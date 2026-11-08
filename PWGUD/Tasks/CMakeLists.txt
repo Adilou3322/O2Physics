@@ -122,6 +122,12 @@ o2physics_add_dpl_workflow(dg-cand-analyzer
                            PUBLIC_LINK_LIBRARIES O2::Framework O2Physics::AnalysisCore O2Physics::DGCutparHolder O2Physics::UDGoodRunSelector O2Physics::DGPIDSelector O2Physics::UDFSParser
                            COMPONENT_NAME Analysis)
 
+o2physics_add_dpl_workflow(dg-cand-cep-analyzer
+                           SOURCES dgCandCEPAnalyzer.cxx
+                           REUSE_FROM UDTablesPCH
+                           PUBLIC_LINK_LIBRARIES O2::Framework O2Physics::AnalysisCore O2Physics::DGCutparHolder O2Physics::UDGoodRunSelector O2Physics::DGPIDSelector O2Physics::UDFSParser
+                           COMPONENT_NAME Analysis)
+
 o2physics_add_dpl_workflow(upc-cand-analyzer
                            SOURCES upcCandidateAnalyzer.cxx
                            REUSE_FROM UDTablesPCH
