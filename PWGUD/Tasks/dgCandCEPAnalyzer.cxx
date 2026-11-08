@@ -32,30 +32,69 @@
 #include <Framework/InitContext.h>
 #include <Framework/runDataProcessing.h>
 
+#include <Math/GenVector/VectorUtil.h>
+#include <Math/Vector4D.h>
 #include <TDatabasePDG.h>
 #include <TH1.h>
 #include <TH2.h>
-#include <TLorentzVector.h>
 #include <TString.h>
-#include <TVector3.h>
 
 #include <Rtypes.h>
 
 #include <algorithm>
+#include <array>
 #include <bitset>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using namespace o2;
 using namespace o2::framework;
 using namespace o2::framework::expressions;
 
+namespace
+{
+// histogram folder per charge class of the candidates: 0 = unlike-sign, 1 = like-sign
+constexpr int kUnlike = 0;
+constexpr int kLike = 1;
+constexpr std::string_view kSign[] = {"unlike/", "like/"};
+
+// FIT QA folder: 0 = before, 1 = after the event selection
+constexpr std::string_view kFITQA[] = {"FIT/QABefore/", "FIT/QAAfter/"};
+
+// exclusivity modes
+enum ExclusivityMode {
+  kInclusive = 0,       // no requirement
+  kSingleCandidate = 1, // exactly one candidate left after the candidate cuts
+  kAllPVTracks = 2,     // the candidate uses all PV tracks
+  kNoExtraTracks = 3    // kAllPVTracks and no additional non-PV tracks
+};
+
+// bins of the track rejection counter, in the order of the cuts in DGPIDSelector::isGoodTrack
+enum TrackRejection {
+  kTrkAll = 0,
+  kTrkTPCRequired,
+  kTrkTPCNCl,
+  kTrkTPCChi2NCl,
+  kTrkPt,
+  kTrkEta,
+  kTrkDCAxy,
+  kTrkDCAz,
+  kTrkPID,
+  kTrkAccepted,
+  kNTrkRejection
+};
+} // namespace
+
 struct DGCandCEPAnalyzer {
 
   // configurables
   Configurable<bool> verbose{"Verbose", false, "Additional printouts"};
-  Configurable<bool> exclusiveFlag{"exclusiveFlag", false, "Flag for reco. in exclusive events"};
+  Configurable<int> exclusivityMode{"exclusivityMode", 2, "0: inclusive, 1: single candidate after candidate cuts, 2: candidate uses all PV tracks, 3: as 2 and no non-PV tracks"};
   Configurable<int> candCaseSel{"CandCase", 0, "0: all Cands, 1: only ColCands,2: only BCCands"};
   Configurable<std::string> goodRunsFile{"goodRunsFile", {}, "json with list of good runs"};
 
@@ -76,6 +115,7 @@ struct DGCandCEPAnalyzer {
   ConfigurableAxis nsTPCAxis{"nsTPCAxis", {100, -20.0, 20.0}, ""};
   ConfigurableAxis DcaAxis{"DcaAxis", {100, -0.5, 0.5}, ""};
   ConfigurableAxis etaAxis{"etaAxis", {200, -2.0, 2.0}, ""};
+  ConfigurableAxis rapAxis{"rapAxis", {200, -2.0, 2.0}, ""};
   ConfigurableAxis angleAxis{"angleAxis", {175, -0.2, 3.3}, ""};
 
   // PID and goodRun selector
@@ -97,7 +137,15 @@ struct DGCandCEPAnalyzer {
   using UDCollisionsFull = soa::Join<aod::UDCollisions, aod::UDCollisionsSels>;
   using UDCollisionFull = UDCollisionsFull::iterator;
   using UDTracksFull = soa::Join<aod::UDTracks, aod::UDTracksDCA, aod::UDTracksPID, aod::UDTracksExtra, aod::UDTracksFlags>;
-  // using UDTracksFull = soa::Join<aod::UDTracks, aod::UDTracksPID, aod::UDTracksExtra, aod::UDTracksFlags>;
+
+  using LorentzVector = ROOT::Math::PxPyPzMVector;
+
+  // a reconstructed candidate: track indices (w.r.t. PV contributors), daughter 4-vectors and their sum
+  struct Candidate {
+    std::vector<int> trkinds;
+    std::vector<LorentzVector> daughters;
+    LorentzVector p4;
+  };
 
   void init(InitContext& context)
   {
@@ -127,14 +175,13 @@ struct DGCandCEPAnalyzer {
     const AxisSpec axisDcaZ{DcaAxis, "DCA_{z} (cm)"};
     const AxisSpec axisDcaXY{DcaAxis, "DCA_{xy} (cm)"};
     const AxisSpec axisEta{etaAxis, "#eta"};
+    const AxisSpec axisRap{rapAxis, "y"};
     const AxisSpec axisP{pAxis, "p_{TPC Inner.} (GeV/c)"};
     const AxisSpec axisAngle{angleAxis, "(#alpha) (rad)"};
 
     if (context.mOptions.get<bool>("processReco")) {
-      // Event statistics and QA
-      auto hSelectionCounter = registry.add<TH1>("stat/hSelectionCounter", "hSelectionCounter;;NEvents", HistType::kTH1I, {{11, 0., 11.}});
-
-      TString SelectionCuts[11] = {
+      // event selection counter (signal chain: unlike-sign candidates)
+      const std::vector<std::string> selectionCuts = {
         "NoSelection",
         "BBCollisions",
         "DGClass",
@@ -143,147 +190,124 @@ struct DGCandCEPAnalyzer {
         "NetChargeCut",
         "PrimTrackWithTOF",
         "FITVeto",
-        "Unlike-sign Ev.",
-        "like-sign Ev.",
-        "Single Cand."};
-      // now we can set BinLabel in histogram Registry
-      for (int i = 0; i < 11; i++) {
-        hSelectionCounter->GetXaxis()->SetBinLabel(i + 1, SelectionCuts[i].Data());
-      };
+        "HasCandidate",
+        "CandidateCuts",
+        "Exclusive"};
+      auto hSelectionCounter = registry.add<TH1>("stat/hSelectionCounter", "hSelectionCounter;;NEvents", HistType::kTH1I, {{static_cast<int>(selectionCuts.size()), 0., static_cast<double>(selectionCuts.size())}});
+      for (std::size_t i = 0; i < selectionCuts.size(); i++) {
+        hSelectionCounter->GetXaxis()->SetBinLabel(i + 1, selectionCuts[i].c_str());
+      }
+
+      // candidate steps for the background chain: like-sign candidates
+      const std::vector<std::string> likeSignCuts = {"HasCandidate", "CandidateCuts", "Exclusive"};
+      auto hLikeSignCounter = registry.add<TH1>("stat/hLikeSignCounter", "hLikeSignCounter;;NEvents", HistType::kTH1I, {{static_cast<int>(likeSignCuts.size()), 0., static_cast<double>(likeSignCuts.size())}});
+      for (std::size_t i = 0; i < likeSignCuts.size(); i++) {
+        hLikeSignCounter->GetXaxis()->SetBinLabel(i + 1, likeSignCuts[i].c_str());
+      }
+
+      // track rejection counter: first failed cut versus PID hypothesis
+      const std::array<std::string, kNTrkRejection> trackCuts = {"All", "TPCRequired", "TPCNCl", "TPCChi2NCl", "Pt", "Eta", "DCAxy", "DCAz", "PID", "Accepted"};
+      const int nHypos = static_cast<int>(anaPars.nCombine());
+      auto hTrackRejection = registry.add<TH2>("stat/hTrackRejection", "Track rejections (first failed cut);;PID hypothesis", HistType::kTH2I, {{kNTrkRejection, 0., static_cast<double>(kNTrkRejection)}, {nHypos, -0.5, nHypos - 0.5}});
+      for (int i = 0; i < kNTrkRejection; i++) {
+        hTrackRejection->GetXaxis()->SetBinLabel(i + 1, trackCuts[i].c_str());
+      }
+      auto pids = anaPars.PIDs();
+      for (int i = 0; i < nHypos && i < static_cast<int>(pids.size()); i++) {
+        hTrackRejection->GetYaxis()->SetBinLabel(i + 1, Form("%d: %d", i, pids[i]));
+      }
 
       registry.add("stat/candCaseAll", "Types of all DG candidates", {HistType::kTH1F, {{3, -0.5, 2.5}}});
       registry.add("stat/candCaseSel", "Types of all selectedDG candidates", {HistType::kTH1F, {{5, -0.5, 4.5}}});
       registry.add("stat/nDGperRun", "Number of DG collisions per run", {HistType::kTH1D, {{1, 0, 1}}});
       registry.add("stat/nPVtracks", "Number of PV tracks of analyzed collisions", {HistType::kTH1D, {{51, -0.5, 50.5}}});
 
-      // FIT signals
-      registry.add("FIT/QABefore/FT0AAmplitude", "Total amplitude in FT0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QABefore/FT0CAmplitude", "Total amplitude in FT0C", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QABefore/FV0AAmplitude", "Total amplitude in FV0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QABefore/FDDAAmplitude", "Total amplitude in FDDA", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QABefore/FDDCAmplitude", "Total amplitude in FDDC", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QABefore/BBFV0A", "FV0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QABefore/BBFT0A", "FT0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QABefore/BBFT0C", "FT0C signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QABefore/BBFDDA", "FDDA signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QABefore/BBFDDC", "FDDC signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+      // FIT signals, before and after the event selection
+      for (const auto& qa : kFITQA) {
+        const std::string dir(qa);
+        registry.add((dir + "FT0AAmplitude").c_str(), "Total amplitude in FT0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "FT0CAmplitude").c_str(), "Total amplitude in FT0C", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "FV0AAmplitude").c_str(), "Total amplitude in FV0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "FDDAAmplitude").c_str(), "Total amplitude in FDDA", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "FDDCAmplitude").c_str(), "Total amplitude in FDDC", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "BBFV0A").c_str(), "FV0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+        registry.add((dir + "BBFT0A").c_str(), "FT0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+        registry.add((dir + "BBFT0C").c_str(), "FT0C signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+        registry.add((dir + "BBFDDA").c_str(), "FDDA signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+        registry.add((dir + "BBFDDC").c_str(), "FDDC signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+      }
 
-      registry.add("FIT/QAAfter/FT0AAmplitude", "Total amplitude in FT0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QAAfter/FT0CAmplitude", "Total amplitude in FT0C", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QAAfter/FV0AAmplitude", "Total amplitude in FV0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QAAfter/FDDAAmplitude", "Total amplitude in FDDA", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QAAfter/FDDCAmplitude", "Total amplitude in FDDC", {HistType::kTH1F, {{5000, 0., 5000.}}});
-      registry.add("FIT/QAAfter/BBFV0A", "FV0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QAAfter/BBFT0A", "FT0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QAAfter/BBFT0C", "FT0C signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QAAfter/BBFDDA", "FDDA signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
-      registry.add("FIT/QAAfter/BBFDDC", "FDDC signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
+      for (const auto& sign : kSign) {
+        const std::string sys = "system/" + std::string(sign);
+        const std::string trk = "tracks/" + std::string(sign);
 
-      // system summary plots
-      registry.add("system/nUnlikeIVMs", "Number of IVMs per DG collision", {HistType::kTH1F, {{36, -0.5, 35.5}}});
-      registry.add("system/unlikeIVMptSysDG", "Invariant mass versus system #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("system/unlikeIVMptTrkDG", "Invariant mass versus track #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("system/nLikeIVMs", "Number of IVMs per DG collision", {HistType::kTH1F, {{36, -0.5, 35.5}}});
-      registry.add("system/likeIVMptSysDG", "Invariant mass versus system #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("system/likeIVMptTrkDG", "Invariant mass versus track #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
+        // system summary plots, valid for any number of prongs
+        registry.add((sys + "nIVMs").c_str(), "Number of candidates passing the candidate cuts per DG collision", {HistType::kTH1F, {{36, -0.5, 35.5}}});
+        registry.add((sys + "IVMptSysDG").c_str(), "Invariant mass versus system #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
+        registry.add((sys + "IVMptTrkDG").c_str(), "Invariant mass versus track #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
+        registry.add((sys + "rapSysDG").c_str(), "System rapidity in DG candidates", {HistType::kTH1F, {axisRap}});
+        registry.add((sys + "IVMrapSysDG").c_str(), "Invariant mass versus system rapidity in DG candidates", {HistType::kTH2F, {axisIVM, axisRap}});
 
-      // track statistics and QA Unlike sign IVMs
-      // tpc nsigma
-      registry.add("tracks/unlike/nSigmaTPCPEl", "n#sigma tpc for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/unlike/nSigmaTPCPPi", "n#sigma tpc for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/unlike/nSigmaTPCPMu", "n#sigma tpc for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/unlike/nSigmaTPCPKa", "n#sigma tpc for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/unlike/nSigmaTPCPPr", "n#sigma tpc for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      // tof nsigma
-      registry.add("tracks/unlike/nSigmaTOFPEl", "n#sigma tof for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/unlike/nSigmaTOFPPi", "n#sigma tof for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/unlike/nSigmaTOFPMu", "n#sigma tof for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/unlike/nSigmaTOFPKa", "n#sigma tof for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/unlike/nSigmaTOFPPr", "n#sigma tof for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      // topo. features
-      registry.add("tracks/unlike/trackHits", "track hits in various detectors", {HistType::kTH1F, {{5, -0.5, 4.5}}});
-      registry.add("tracks/unlike/dcaXYDG", "dcaxy in dg candidates", {HistType::kTH1F, {axisDcaXY}});
-      registry.add("tracks/unlike/dcaZDG", "dcaz in dg candidates", {HistType::kTH1F, {axisDcaZ}});
-      registry.add("tracks/unlike/TPCNCl", "number of found tpc clusters", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("tracks/unlike/TPCChi2NCl", "tpc chi2 per cluster of tracks", {HistType::kTH1F, {{200, 0., 50.}}});
-      registry.add("tracks/unlike/ptTrkdcaXYDG", "dcaxy versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaXY}});
-      registry.add("tracks/unlike/ptTrkdcaZDG", "dcaz versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaZ}});
+        // track QA of all candidate daughters
+        registry.add((trk + "nSigmaTPCPEl").c_str(), "n#sigma tpc for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
+        registry.add((trk + "nSigmaTPCPPi").c_str(), "n#sigma tpc for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
+        registry.add((trk + "nSigmaTPCPMu").c_str(), "n#sigma tpc for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
+        registry.add((trk + "nSigmaTPCPKa").c_str(), "n#sigma tpc for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
+        registry.add((trk + "nSigmaTPCPPr").c_str(), "n#sigma tpc for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
+        registry.add((trk + "nSigmaTOFPEl").c_str(), "n#sigma tof for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
+        registry.add((trk + "nSigmaTOFPPi").c_str(), "n#sigma tof for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
+        registry.add((trk + "nSigmaTOFPMu").c_str(), "n#sigma tof for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
+        registry.add((trk + "nSigmaTOFPKa").c_str(), "n#sigma tof for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
+        registry.add((trk + "nSigmaTOFPPr").c_str(), "n#sigma tof for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
+        registry.add((trk + "trackHits").c_str(), "track hits in various detectors", {HistType::kTH1F, {{5, -0.5, 4.5}}});
+        registry.add((trk + "dcaXYDG").c_str(), "dcaxy in dg candidates", {HistType::kTH1F, {axisDcaXY}});
+        registry.add((trk + "dcaZDG").c_str(), "dcaz in dg candidates", {HistType::kTH1F, {axisDcaZ}});
+        registry.add((trk + "TPCNCl").c_str(), "number of found tpc clusters", {HistType::kTH1F, {{200, 0., 200.}}});
+        registry.add((trk + "TPCChi2NCl").c_str(), "tpc chi2 per cluster of tracks", {HistType::kTH1F, {{200, 0., 50.}}});
+        registry.add((trk + "ptTrkdcaXYDG").c_str(), "dcaxy versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaXY}});
+        registry.add((trk + "ptTrkdcaZDG").c_str(), "dcaz versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaZ}});
+        registry.add((trk + "ptEta").c_str(), "#it{p_{T}} versus eta of candidate daughters", {HistType::kTH2F, {axispt, axisEta}});
 
-      // track statistics and QA Like sign IVMs
-      // tpc nsigma
-      registry.add("tracks/like/nSigmaTPCPEl", "n#sigma tpc for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/like/nSigmaTPCPPi", "n#sigma tpc for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/like/nSigmaTPCPMu", "n#sigma tpc for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/like/nSigmaTPCPKa", "n#sigma tpc for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      registry.add("tracks/like/nSigmaTPCPPr", "n#sigma tpc for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
-      // tof nsigma
-      registry.add("tracks/like/nSigmaTOFPEl", "n#sigma tof for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/like/nSigmaTOFPPi", "n#sigma tof for pions versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/like/nSigmaTOFPMu", "n#sigma tof for muons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/like/nSigmaTOFPKa", "n#sigma tof for kaons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      registry.add("tracks/like/nSigmaTOFPPr", "n#sigma tof for protons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTOF}});
-      // topo. features
-      registry.add("tracks/like/trackHits", "track hits in various detectors", {HistType::kTH1F, {{5, -0.5, 4.5}}});
-      registry.add("tracks/like/dcaXYDG", "dcaxy in dg candidates", {HistType::kTH1F, {axisDcaXY}});
-      registry.add("tracks/like/dcaZDG", "dcaz in dg candidates", {HistType::kTH1F, {axisDcaZ}});
-      registry.add("tracks/like/TPCNCl", "number of found tpc clusters", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("tracks/like/TPCChi2NCl", "tpc chi2 per cluster of tracks", {HistType::kTH1F, {{200, 0., 50.}}});
-      registry.add("tracks/like/ptTrkdcaXYDG", "dcaxy versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaXY}});
-      registry.add("tracks/like/ptTrkdcaZDG", "dcaz versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaZ}});
+        // 2-prong specific histograms
+        if (anaPars.nCombine() == 2) {
+          const std::string two = "2Prong/" + std::string(sign);
+          registry.add((two + "TPCNCl1").c_str(), "Number of found TPC clusters of track 1", {HistType::kTH1F, {{200, 0., 200.}}});
+          registry.add((two + "TPCNCl2").c_str(), "Number of found TPC clusters of track 2", {HistType::kTH1F, {{200, 0., 200.}}});
+          registry.add((two + "TPCChi2NCl1").c_str(), "TPC chi2 of track 1", {HistType::kTH1F, {{100, 0., 5.}}});
+          registry.add((two + "TPCChi2NCl2").c_str(), "TPC chi2 of track 2", {HistType::kTH1F, {{100, 0., 5.}}});
+          registry.add((two + "TPCsignal1").c_str(), "TPC signal of track 1", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
+          registry.add((two + "TPCsignal2").c_str(), "TPC signal of track 2", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
+          registry.add((two + "sig1VsSig2TPC").c_str(), "TPC signals of track 1 versus track 2", {HistType::kTH2F, {{300, 0., 150.}, {300, 0., 150.}}});
+          registry.add((two + "TOFsignal1").c_str(), "TOF signal of track 1", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
+          registry.add((two + "TOFsignal2").c_str(), "TOF signal of track 2", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
+          registry.add((two + "sig1VsSig2TOF").c_str(), "TOF signals of track 1 versus track 2", {HistType::kTH2F, {{1000, -5., 5.}, {1000, -5., 5.}}});
+          registry.add((two + "eta1Vseta2").c_str(), "etas of track 1 versus track 2", {HistType::kTH2F, {axisEta, axisEta}});
+          registry.add((two + "pt1pt2").c_str(), "#it{p_{T}} of track 1 versus track 2", {HistType::kTH2F, {axispt, axispt}});
+          registry.add((two + "pt1eta1").c_str(), "#it{p_{T}} versus eta of track 1", {HistType::kTH2F, {axispt, axisEta}});
+          registry.add((two + "pt2eta2").c_str(), "#it{p_{T}} versus eta of track 2", {HistType::kTH2F, {axispt, axisEta}});
+          registry.add((two + "Angle").c_str(), "Angle between both tracks", {HistType::kTH1F, {axisAngle}});
+          registry.add((two + "AngleIVM").c_str(), "Angle versus invariant mass", {HistType::kTH2F, {axisIVM, axisAngle}});
+          registry.add((two + "IVMass").c_str(), "invariant mass", {HistType::kTH1F, {axisIVM}});
+          registry.add((two + "pt1IVM").c_str(), "#it{p_{T}} of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
+          registry.add((two + "pt2IVM").c_str(), "#it{p_{T}} of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
+          registry.add((two + "eta1IVM").c_str(), "eta of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
+          registry.add((two + "eta2IVM").c_str(), "eta of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
+          registry.add((two + "chi2NCl1IVM").c_str(), "TPC chi2 of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
+          registry.add((two + "chi2NCl2IVM").c_str(), "TPC chi2 of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
+          registry.add((two + "NCl1IVM").c_str(), "Number of found TPC clusters of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
+          registry.add((two + "NCl2IVM").c_str(), "Number of found TPC clusters of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
+        }
 
-      // 2 track events
-      registry.add("2Prong/unlike/TPCNCl1", "Number of found TPC clusters of track 1", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("2Prong/unlike/TPCNCl2", "Number of found TPC clusters of track 2", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("2Prong/unlike/TPCChi2NCl1", "TPC chi2 of track 1", {HistType::kTH1F, {{100, 0., 5.}}});
-      registry.add("2Prong/unlike/TPCChi2NCl2", "TPC chi2 of track 2", {HistType::kTH1F, {{100, 0., 5.}}});
-      registry.add("2Prong/unlike/TPCsignal1", "TPC signal of track 1", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-      registry.add("2Prong/unlike/TPCsignal2", "TPC signal of track 2", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-      registry.add("2Prong/unlike/sig1VsSig2TPC", "TPC signals of track 1 versus track 2", {HistType::kTH2F, {{300, 0., 150.}, {300, 0., 150.}}});
-      registry.add("2Prong/unlike/TOFsignal1", "TOF signal of track 1", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-      registry.add("2Prong/unlike/TOFsignal2", "TOF signal of track 2", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-      registry.add("2Prong/unlike/sig1VsSig2TOF", "TOF signals of track 1 versus track 2", {HistType::kTH2F, {{1000, -5., 5.}, {1000, -5., 5.}}});
-      registry.add("2Prong/unlike/eta1Vseta2", "etas of track 1 versus track 2", {HistType::kTH2F, {axisEta, axisEta}});
-      registry.add("2Prong/unlike/pt1pt2", "#it{p_{T}} of track 1 versus track 2", {HistType::kTH2F, {axispt, axispt}});
-      registry.add("2Prong/unlike/pt1eta1", "#it{p_{T}} versus eta of track 1", {HistType::kTH2F, {axispt, axisEta}});
-      registry.add("2Prong/unlike/pt2eta2", "#it{p_{T}} versus eta of track 2", {HistType::kTH2F, {axispt, axisEta}});
-      registry.add("2Prong/unlike/Angle", "Angle between both tracks", {HistType::kTH1F, {angleAxis}});
-      registry.add("2Prong/unlike/AngleIVM", "Angle versus invariant mass", {HistType::kTH2F, {axisIVM, angleAxis}});
-      registry.add("2Prong/unlike/IVMass", "invariant mass", {HistType::kTH1F, {axisIVM}});
-      registry.add("2Prong/unlike/pt1IVM", "#it{p_{T}} of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("2Prong/unlike/pt2IVM", "#it{p_{T}} of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("2Prong/unlike/eta1IVM", "eta of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
-      registry.add("2Prong/unlike/eta2IVM", "eta of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
-      registry.add("2Prong/unlike/chi2NCl1IVM", "TPC chi2 of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-      registry.add("2Prong/unlike/chi2NCl2IVM", "TPC chi2 of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-      registry.add("2Prong/unlike/NCl1IVM", "Number of found TPC clusters of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
-      registry.add("2Prong/unlike/NCl2IVM", "Number of found TPC clusters of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
-
-      // 2 track events
-      registry.add("2Prong/like/TPCNCl1", "Number of found TPC clusters of track 1", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("2Prong/like/TPCNCl2", "Number of found TPC clusters of track 2", {HistType::kTH1F, {{200, 0., 200.}}});
-      registry.add("2Prong/like/TPCChi2NCl1", "TPC chi2 of track 1", {HistType::kTH1F, {{100, 0., 5.}}});
-      registry.add("2Prong/like/TPCChi2NCl2", "TPC chi2 of track 2", {HistType::kTH1F, {{100, 0., 5.}}});
-      registry.add("2Prong/like/TPCsignal1", "TPC signal of track 1", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-      registry.add("2Prong/like/TPCsignal2", "TPC signal of track 2", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-      registry.add("2Prong/like/sig1VsSig2TPC", "TPC signals of track 1 versus track 2", {HistType::kTH2F, {{300, 0., 150.}, {300, 0., 150.}}});
-      registry.add("2Prong/like/TOFsignal1", "TOF signal of track 1", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-      registry.add("2Prong/like/TOFsignal2", "TOF signal of track 2", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-      registry.add("2Prong/like/sig1VsSig2TOF", "TOF signals of track 1 versus track 2", {HistType::kTH2F, {{1000, -5., 5.}, {1000, -5., 5.}}});
-      registry.add("2Prong/like/eta1Vseta2", "etas of track 1 versus track 2", {HistType::kTH2F, {axisEta, axisEta}});
-      registry.add("2Prong/like/pt1pt2", "#it{p_{T}} of track 1 versus track 2", {HistType::kTH2F, {axispt, axispt}});
-      registry.add("2Prong/like/pt1eta1", "#it{p_{T}} versus eta of track 1", {HistType::kTH2F, {axispt, axisEta}});
-      registry.add("2Prong/like/pt2eta2", "#it{p_{T}} versus eta of track 2", {HistType::kTH2F, {axispt, axisEta}});
-      registry.add("2Prong/like/Angle", "Angle between both tracks", {HistType::kTH1F, {angleAxis}});
-      registry.add("2Prong/like/AngleIVM", "Angle versus invariant mass", {HistType::kTH2F, {axisIVM, angleAxis}});
-      registry.add("2Prong/like/IVMass", "invariant mass", {HistType::kTH1F, {axisIVM}});
-      registry.add("2Prong/like/pt1IVM", "#it{p_{T}} of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("2Prong/like/pt2IVM", "#it{p_{T}} of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
-      registry.add("2Prong/like/eta1IVM", "eta of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
-      registry.add("2Prong/like/eta2IVM", "eta of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
-      registry.add("2Prong/like/chi2NCl1IVM", "TPC chi2 of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-      registry.add("2Prong/like/chi2NCl2IVM", "TPC chi2 of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-      registry.add("2Prong/like/NCl1IVM", "Number of found TPC clusters of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
-      registry.add("2Prong/like/NCl2IVM", "Number of found TPC clusters of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
+        // 4-prong specific histograms
+        if (anaPars.nCombine() == 4) {
+          const std::string four = "4Prong/" + std::string(sign);
+          registry.add((four + "IVMass").c_str(), "invariant mass", {HistType::kTH1F, {axisIVM}});
+          registry.add((four + "IVMpt").c_str(), "Invariant mass versus system #it{p_{T}}", {HistType::kTH2F, {axisIVM, axispt}});
+          registry.add((four + "mPair").c_str(), "Invariant mass of all opposite-sign daughter pairs", {HistType::kTH1F, {axisIVM}});
+          registry.add((four + "mPairIVM").c_str(), "Opposite-sign pair mass versus invariant mass", {HistType::kTH2F, {axisIVM, axisIVM}});
+          registry.add((four + "m12m34").c_str(), "Masses of the two neutral pairs (both pairings);M_{12} (GeV/c^{2});M_{34} (GeV/c^{2})", {HistType::kTH2F, {axisIVM, axisIVM}});
+        }
+      }
     }
 
     if (context.mOptions.get<bool>("processMcTruth")) {
@@ -295,6 +319,260 @@ struct DGCandCEPAnalyzer {
   // PV contributors
   Filter PVContributorFilter = aod::udtrack::isPVContributor == true;
   using PVTracks = soa::Filtered<UDTracksFull>;
+
+  // fill FIT QA histograms, before (I = 0) or after (I = 1) the event selection
+  template <int I>
+  void fillFITQA(UDCollisionFull const& dgcand)
+  {
+    registry.fill(HIST(kFITQA[I]) + HIST("FT0AAmplitude"), dgcand.totalFT0AmplitudeA(), 1.);
+    registry.fill(HIST(kFITQA[I]) + HIST("FT0CAmplitude"), dgcand.totalFT0AmplitudeC(), 1.);
+    registry.fill(HIST(kFITQA[I]) + HIST("FV0AAmplitude"), dgcand.totalFV0AmplitudeA(), 1.);
+    registry.fill(HIST(kFITQA[I]) + HIST("FDDAAmplitude"), dgcand.totalFDDAmplitudeA(), 1.);
+    registry.fill(HIST(kFITQA[I]) + HIST("FDDCAmplitude"), dgcand.totalFDDAmplitudeC(), 1.);
+    for (auto bit = 0; bit < 33; bit++) {
+      registry.fill(HIST(kFITQA[I]) + HIST("BBFV0A"), bit - 16, TESTBIT(dgcand.bbFV0Apf(), bit));
+      registry.fill(HIST(kFITQA[I]) + HIST("BBFT0A"), bit - 16, TESTBIT(dgcand.bbFT0Apf(), bit));
+      registry.fill(HIST(kFITQA[I]) + HIST("BBFT0C"), bit - 16, TESTBIT(dgcand.bbFT0Cpf(), bit));
+      registry.fill(HIST(kFITQA[I]) + HIST("BBFDDA"), bit - 16, TESTBIT(dgcand.bbFDDApf(), bit));
+      registry.fill(HIST(kFITQA[I]) + HIST("BBFDDC"), bit - 16, TESTBIT(dgcand.bbFDDCpf(), bit));
+    }
+  }
+
+  // first cut of DGPIDSelector::isGoodTrack which is failed by a track for PID hypothesis hypo
+  template <typename TTrack>
+  int trackRejection(TTrack const& track, int hypo)
+  {
+    // the non-PID cuts follow the order of DGPIDSelector::isGoodTrack
+    int result = kTrkAccepted;
+    auto nTPCCL = track.tpcNClsFindable() - track.tpcNClsFindableMinusFound();
+    auto dcaXYMax = std::abs(anaPars.maxDCAxy());
+    auto dcaZMax = std::abs(anaPars.maxDCAz());
+    LorentzVector v(track.px(), track.py(), track.pz(), 0.);
+    if (!anaPars.ITSOnlyTracks() && !track.hasTPC()) {
+      result = kTrkTPCRequired;
+    } else if (nTPCCL < anaPars.minNClTPC() || nTPCCL > anaPars.maxNClTPC()) {
+      result = kTrkTPCNCl;
+    } else if (track.tpcChi2NCl() < anaPars.minChi2NClTPC() || track.tpcChi2NCl() > anaPars.maxChi2NClTPC()) {
+      result = kTrkTPCChi2NCl;
+    } else if (track.pt() < anaPars.minpt() || track.pt() > anaPars.maxpt()) {
+      result = kTrkPt;
+    } else if (v.Eta() < anaPars.mineta() || v.Eta() > anaPars.maxeta()) {
+      result = kTrkEta;
+    } else if (track.dcaXY() < -dcaXYMax || track.dcaXY() > dcaXYMax) {
+      result = kTrkDCAxy;
+    } else if (track.dcaZ() < -dcaZMax || track.dcaZ() > dcaZMax) {
+      result = kTrkDCAz;
+    }
+
+    // the final decision is taken by the PID selector
+    bool isGood = pidsel.isGoodTrack(track, hypo);
+    if (result == kTrkAccepted && !isGood) {
+      result = kTrkPID;
+    } else if (result != kTrkAccepted && isGood) {
+      LOGF(warning, "Track rejection counter (bin %d) inconsistent with DGPIDSelector::isGoodTrack", result);
+      result = kTrkAccepted;
+    }
+    return result;
+  }
+
+  // build a candidate from the track indices of a DGParticle; masses follow the order of the PID hypotheses
+  template <typename TTracks>
+  Candidate makeCandidate(DGParticle& ivm, TTracks const& tracks)
+  {
+    Candidate cand;
+    cand.trkinds = ivm.trkinds();
+    auto pids = anaPars.PIDs();
+    for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
+      auto track = tracks.begin() + cand.trkinds[i];
+      LorentzVector daughter(track.px(), track.py(), track.pz(), particleMass(pdg, pids[i]));
+      cand.daughters.push_back(daughter);
+      cand.p4 += daughter;
+    }
+    return cand;
+  }
+
+  bool passesCandidateCuts(Candidate const& cand)
+  {
+    // cut on pt-system
+    if (cand.p4.Pt() < anaPars.minptsys() || cand.p4.Pt() > anaPars.maxptsys()) {
+      return false;
+    }
+    // applicable to 2-track candidates - cut on angle between two tracks
+    if (cand.daughters.size() == 2) {
+      auto angle = ROOT::Math::VectorUtil::Angle(cand.daughters[0], cand.daughters[1]);
+      LOGF(debug, "angle %f (%f / %f)", angle, anaPars.minAlpha(), anaPars.maxAlpha());
+      if (angle < anaPars.minAlpha() || angle > anaPars.maxAlpha()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // exclusivity decision for nCands candidates which passed the candidate cuts
+  bool isExclusive(int nCands, int nPVTracks, int nTracks)
+  {
+    if (nCands == 0) {
+      return false;
+    }
+    switch (exclusivityMode) {
+      case kInclusive:
+        return true;
+      case kSingleCandidate:
+        return nCands == 1;
+      case kAllPVTracks:
+        return nPVTracks == static_cast<int>(anaPars.nCombine());
+      case kNoExtraTracks:
+        return nPVTracks == static_cast<int>(anaPars.nCombine()) && nTracks == nPVTracks;
+      default:
+        LOGF(fatal, "Unknown exclusivityMode %d", static_cast<int>(exclusivityMode));
+    }
+    return false;
+  }
+
+  // fill the histograms of the accepted candidates of one charge class (S = kUnlike or kLike)
+  template <int S, typename TTracks>
+  void fillCandidates(std::vector<Candidate> const& cands, TTracks const& tracks)
+  {
+    for (const auto& cand : cands) {
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMptSysDG"), cand.p4.M(), cand.p4.Pt());
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("rapSysDG"), cand.p4.Rapidity());
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMrapSysDG"), cand.p4.M(), cand.p4.Rapidity());
+
+      // loop over daughters and fill related histograms
+      for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
+        auto track = tracks.begin() + cand.trkinds[i];
+        registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMptTrkDG"), cand.p4.M(), track.pt());
+
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("trackHits"), 0., 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("trackHits"), 1., track.hasITS() * 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("trackHits"), 2., track.hasTPC() * 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("trackHits"), 3., track.hasTRD() * 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("trackHits"), 4., track.hasTOF() * 1.);
+
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("dcaXYDG"), track.dcaXY());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("ptTrkdcaXYDG"), track.pt(), track.dcaXY());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("dcaZDG"), track.dcaZ());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("ptTrkdcaZDG"), track.pt(), track.dcaZ());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("TPCNCl"), track.tpcNClsFindable() - track.tpcNClsFindableMinusFound(), 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("TPCChi2NCl"), track.tpcChi2NCl(), 1.);
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("ptEta"), track.pt(), cand.daughters[i].Eta());
+
+        // fill nSigma histograms
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTPCPEl"), track.pt(), track.tpcNSigmaEl());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTPCPPi"), track.pt(), track.tpcNSigmaPi());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTPCPMu"), track.pt(), track.tpcNSigmaMu());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTPCPKa"), track.pt(), track.tpcNSigmaKa());
+        registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTPCPPr"), track.pt(), track.tpcNSigmaPr());
+        if (track.hasTOF()) {
+          LOGF(debug, "tofNSigmaPi %f", track.tofNSigmaPi());
+          registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTOFPEl"), track.pt(), track.tofNSigmaEl());
+          registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTOFPPi"), track.pt(), track.tofNSigmaPi());
+          registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTOFPMu"), track.pt(), track.tofNSigmaMu());
+          registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTOFPKa"), track.pt(), track.tofNSigmaKa());
+          registry.fill(HIST("tracks/") + HIST(kSign[S]) + HIST("nSigmaTOFPPr"), track.pt(), track.tofNSigmaPr());
+        }
+      }
+
+      if (cand.daughters.size() == 2) {
+        fillTwoProngHists<S>(cand, tracks);
+      } else if (cand.daughters.size() == 4) {
+        fillFourProngHists<S>(cand, tracks);
+      }
+    }
+  }
+
+  // a function to fill 2Prong histograms
+  template <int S, typename TTracks>
+  void fillTwoProngHists(Candidate const& cand, TTracks const& tracks)
+  {
+    auto trk1 = tracks.begin() + cand.trkinds[0];
+    auto trk2 = tracks.begin() + cand.trkinds[1];
+    const auto& v1 = cand.daughters[0];
+    const auto& v2 = cand.daughters[1];
+    auto signalTPC1 = trk1.tpcSignal();
+    auto signalTPC2 = trk2.tpcSignal();
+    auto signalTOF1 = trk1.tofSignal() / 1.E4;
+    auto signalTOF2 = trk2.tofSignal() / 1.E4;
+    auto angle = ROOT::Math::VectorUtil::Angle(v1, v2);
+    auto mass = cand.p4.M();
+
+    LOGF(debug, "TOF signals %f %f", signalTOF1, signalTOF2);
+
+    // two-prong daughter track angle
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("Angle"), angle, 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("AngleIVM"), mass, angle, 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("IVMass"), mass, 1.);
+    // daughter track features
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCChi2NCl1"), trk1.tpcChi2NCl(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCChi2NCl2"), trk2.tpcChi2NCl(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("pt1eta1"), trk1.pt(), v1.Eta(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("pt2eta2"), trk2.pt(), v2.Eta(), 1.);
+    // daughter track 1 v daughter track 2
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("pt1pt2"), trk1.pt(), trk2.pt(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("eta1Vseta2"), v1.Eta(), v2.Eta());
+    // daughter track features v invariant mass
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("pt1IVM"), mass, trk1.pt(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("pt2IVM"), mass, trk2.pt(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("eta1IVM"), mass, v1.Eta(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("eta2IVM"), mass, v2.Eta(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("chi2NCl1IVM"), mass, trk1.tpcChi2NCl(), 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("chi2NCl2IVM"), mass, trk2.tpcChi2NCl(), 1.);
+    // daughter track # TPC Clusters
+    auto nTPCCL = trk1.tpcNClsFindable() - trk1.tpcNClsFindableMinusFound();
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCNCl1"), nTPCCL, 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("NCl1IVM"), mass, nTPCCL, 1.);
+    nTPCCL = trk2.tpcNClsFindable() - trk2.tpcNClsFindableMinusFound();
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCNCl2"), nTPCCL, 1.);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("NCl2IVM"), mass, nTPCCL, 1.);
+    // daughter track TPC features
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCsignal1"), trk1.tpcInnerParam(), signalTPC1);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TPCsignal2"), trk2.tpcInnerParam(), signalTPC2);
+    registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("sig1VsSig2TPC"), signalTPC1, signalTPC2);
+    // daughter track TOF features - if defined
+    if (trk1.hasTOF()) {
+      registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TOFsignal1"), v1.P(), signalTOF1);
+    }
+    if (trk2.hasTOF()) {
+      registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("TOFsignal2"), v2.P(), signalTOF2);
+    }
+    if (trk1.hasTOF() && trk2.hasTOF()) {
+      registry.fill(HIST("2Prong/") + HIST(kSign[S]) + HIST("sig1VsSig2TOF"), signalTOF1, signalTOF2);
+    }
+  }
+
+  // a function to fill 4Prong histograms
+  template <int S, typename TTracks>
+  void fillFourProngHists(Candidate const& cand, TTracks const& tracks)
+  {
+    auto mass = cand.p4.M();
+    registry.fill(HIST("4Prong/") + HIST(kSign[S]) + HIST("IVMass"), mass, 1.);
+    registry.fill(HIST("4Prong/") + HIST(kSign[S]) + HIST("IVMpt"), mass, cand.p4.Pt(), 1.);
+
+    // split daughters by charge
+    std::vector<std::size_t> pos, neg;
+    for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
+      auto track = tracks.begin() + cand.trkinds[i];
+      (track.sign() > 0 ? pos : neg).push_back(i);
+    }
+
+    // all opposite-sign daughter pairs
+    for (auto ip : pos) {
+      for (auto in : neg) {
+        auto mPair = (cand.daughters[ip] + cand.daughters[in]).M();
+        registry.fill(HIST("4Prong/") + HIST(kSign[S]) + HIST("mPair"), mPair, 1.);
+        registry.fill(HIST("4Prong/") + HIST(kSign[S]) + HIST("mPairIVM"), mass, mPair, 1.);
+      }
+    }
+
+    // the two pairings into two neutral pairs, only possible for 2 positive and 2 negative daughters
+    if (pos.size() == 2 && neg.size() == 2) {
+      for (std::size_t k = 0; k < 2; k++) {
+        auto m12 = (cand.daughters[pos[0]] + cand.daughters[neg[k]]).M();
+        auto m34 = (cand.daughters[pos[1]] + cand.daughters[neg[1 - k]]).M();
+        registry.fill(HIST("4Prong/") + HIST(kSign[S]) + HIST("m12m34"), m12, m34, 1.);
+      }
+    }
+  }
 
   void processReco(UDCollisionFull const& dgcand, UDTracksFull const& dgtracks, PVTracks const& PVContributors)
   {
@@ -319,20 +597,8 @@ struct DGCandCEPAnalyzer {
       LOGF(info, "done!");
     }
 
-    // fill FIT amplitude histograms
-    registry.fill(HIST("FIT/QABefore/FT0AAmplitude"), dgcand.totalFT0AmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QABefore/FT0CAmplitude"), dgcand.totalFT0AmplitudeC(), 1.);
-    registry.fill(HIST("FIT/QABefore/FV0AAmplitude"), dgcand.totalFV0AmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QABefore/FDDAAmplitude"), dgcand.totalFDDAmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QABefore/FDDCAmplitude"), dgcand.totalFDDAmplitudeC(), 1.);
-    // fill BBFlag histograms
-    for (auto bit = 0; bit < 33; bit++) {
-      registry.fill(HIST("FIT/QABefore/BBFV0A"), bit - 16, TESTBIT(dgcand.bbFV0Apf(), bit));
-      registry.fill(HIST("FIT/QABefore/BBFT0A"), bit - 16, TESTBIT(dgcand.bbFT0Apf(), bit));
-      registry.fill(HIST("FIT/QABefore/BBFT0C"), bit - 16, TESTBIT(dgcand.bbFT0Cpf(), bit));
-      registry.fill(HIST("FIT/QABefore/BBFDDA"), bit - 16, TESTBIT(dgcand.bbFDDApf(), bit));
-      registry.fill(HIST("FIT/QABefore/BBFDDC"), bit - 16, TESTBIT(dgcand.bbFDDCpf(), bit));
-    }
+    // fill FIT histograms before event selections
+    fillFITQA<0>(dgcand);
 
     // start of event selections
     // is BB bunch?
@@ -349,7 +615,6 @@ struct DGCandCEPAnalyzer {
     // 1. candidate has associated BC and associated collision
     // 2. candidate has associated BC but no associated collision
     // 3. candidate has no associated BC
-
     int candCase = 1;
     if (dgcand.posX() == -1. && dgcand.posY() == 1. && dgcand.posZ() == -1.) {
       candCase = 2;
@@ -410,326 +675,92 @@ struct DGCandCEPAnalyzer {
       if (anaPars.FITvetoes()[4] && TESTBIT(dgcand.bbFDDCpf(), bit))
         return;
     }
-
     registry.fill(HIST("stat/hSelectionCounter"), 7);
+
+    // track rejection counter for all PV tracks and PID hypotheses
+    const int nHypos = static_cast<int>(anaPars.nCombine());
+    for (const auto& track : PVContributors) {
+      for (int hypo = 0; hypo < nHypos; hypo++) {
+        registry.fill(HIST("stat/hTrackRejection"), kTrkAll, hypo);
+        registry.fill(HIST("stat/hTrackRejection"), trackRejection(track, hypo), hypo);
+      }
+    }
 
     // find track combinations which are compatible with PID cuts
     auto nIVMs = pidsel.computeIVMs(PVContributors);
-
-    // check if reco. candidates is not empty
-    if (nIVMs[0] == 0 && nIVMs[1] == 0) {
+    LOGF(debug, "nIVMs; Unlike %d / Like %d", nIVMs[kUnlike], nIVMs[kLike]);
+    if (nIVMs[kUnlike] == 0 && nIVMs[kLike] == 0) {
       LOGF(debug, "Rejected 4: no IVMs.");
       return;
     }
-    LOGF(debug, "nIVMs; Unlike %d / Like %d", nIVMs[0], nIVMs[1]);
 
-    // End of event selections
+    // apply the candidate cuts
+    std::array<std::vector<Candidate>, 2> cands;
+    auto unlikeIVMs = pidsel.unlikeIVMs();
+    auto likeIVMs = pidsel.likeIVMs();
+    for (auto& ivm : unlikeIVMs) {
+      auto cand = makeCandidate(ivm, PVContributors);
+      if (passesCandidateCuts(cand)) {
+        cands[kUnlike].push_back(cand);
+      }
+    }
+    for (auto& ivm : likeIVMs) {
+      auto cand = makeCandidate(ivm, PVContributors);
+      if (passesCandidateCuts(cand)) {
+        cands[kLike].push_back(cand);
+      }
+    }
+    LOGF(debug, "good candidates; Unlike %d / Like %d", cands[kUnlike].size(), cands[kLike].size());
+    registry.fill(HIST("system/unlike/nIVMs"), cands[kUnlike].size(), 1.);
+    registry.fill(HIST("system/like/nIVMs"), cands[kLike].size(), 1.);
 
-    if (nIVMs[0] != 0) {
+    // exclusivity
+    const int nPVTracks = PVContributors.size();
+    const int nTracks = dgtracks.size();
+    std::array<bool, 2> exclusive{};
+    for (int s = kUnlike; s <= kLike; s++) {
+      exclusive[s] = isExclusive(cands[s].size(), nPVTracks, nTracks);
+    }
+
+    // update the candidate steps of the counters
+    if (nIVMs[kUnlike] > 0) {
       registry.fill(HIST("stat/hSelectionCounter"), 8);
+      if (!cands[kUnlike].empty()) {
+        registry.fill(HIST("stat/hSelectionCounter"), 9);
+        if (exclusive[kUnlike]) {
+          registry.fill(HIST("stat/hSelectionCounter"), 10);
+        }
+      }
     }
-
-    if (nIVMs[1] != 0) {
-      registry.fill(HIST("stat/hSelectionCounter"), 9);
+    if (nIVMs[kLike] > 0) {
+      registry.fill(HIST("stat/hLikeSignCounter"), 0);
+      if (!cands[kLike].empty()) {
+        registry.fill(HIST("stat/hLikeSignCounter"), 1);
+        if (exclusive[kLike]) {
+          registry.fill(HIST("stat/hLikeSignCounter"), 2);
+        }
+      }
     }
-
-    if (exclusiveFlag && nIVMs[0] > 1) {
-      LOGF(debug, "Rejected 5: %d > 1 Unlike IVM found; process is not exclusive for %d nCombine chosen.", nIVMs[0], anaPars.nCombine());
+    if (!exclusive[kUnlike] && !exclusive[kLike]) {
+      LOGF(debug, "Rejected 5: no candidates left for exclusivityMode %d.", static_cast<int>(exclusivityMode));
       return;
     }
-    if (nIVMs[0] == 1 && nIVMs[1] == 0) {
-      registry.fill(HIST("stat/hSelectionCounter"), 10);
-    }
+    // End of event selections
+
     // update histogram stat/candCase and stat/nDGperRun
     registry.fill(HIST("stat/candCaseSel"), 0, 1.);
     registry.fill(HIST("stat/candCaseSel"), candCase, 1.);
 
-    /*
-    // check bcnum
-    if (bcnums.find(bcnum) != bcnums.end()) {
-      LOGF(debug, "candCase %d bcnum %d allready found! ", candCase, bcnum);
-      registry.fill(HIST("stat/candCaseSel"), 4, 1.);
-    } else {
-      bcnums.insert(bcnum);
-    }
-    */
-
-    // fill FIT amplitude histograms after event selections
-    registry.fill(HIST("FIT/QAAfter/FT0AAmplitude"), dgcand.totalFT0AmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QAAfter/FT0CAmplitude"), dgcand.totalFT0AmplitudeC(), 1.);
-    registry.fill(HIST("FIT/QAAfter/FV0AAmplitude"), dgcand.totalFV0AmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QAAfter/FDDAAmplitude"), dgcand.totalFDDAmplitudeA(), 1.);
-    registry.fill(HIST("FIT/QAAfter/FDDCAmplitude"), dgcand.totalFDDAmplitudeC(), 1.);
-
-    // fill BBFlag histograms after event selections
-    for (auto bit = 0; bit < 33; bit++) {
-      registry.fill(HIST("FIT/QAAfter/BBFV0A"), bit - 16, TESTBIT(dgcand.bbFV0Apf(), bit));
-      registry.fill(HIST("FIT/QAAfter/BBFT0A"), bit - 16, TESTBIT(dgcand.bbFT0Apf(), bit));
-      registry.fill(HIST("FIT/QAAfter/BBFT0C"), bit - 16, TESTBIT(dgcand.bbFT0Cpf(), bit));
-      registry.fill(HIST("FIT/QAAfter/BBFDDA"), bit - 16, TESTBIT(dgcand.bbFDDApf(), bit));
-      registry.fill(HIST("FIT/QAAfter/BBFDDC"), bit - 16, TESTBIT(dgcand.bbFDDCpf(), bit));
-    }
-
+    // fill FIT histograms after event selections
+    fillFITQA<1>(dgcand);
     registry.get<TH1>(HIST("stat/nDGperRun"))->Fill(Form("%d", run), 1);
 
-    // process unlike-sign candidates
-    int goodIVMs = 0;
-    for (auto ivm : pidsel.unlikeIVMs()) {
-      // cut on pt-system
-      if (ivm.Perp() < anaPars.minptsys() || ivm.Perp() > anaPars.maxptsys()) {
-        continue;
-      }
-
-      // loop over tracks of IVM and fill related histograms
-      for (auto ind : ivm.trkinds()) {
-        auto track = PVContributors.begin() + ind;
-        registry.fill(HIST("system/unlikeIVMptTrkDG"), ivm.M(), track.pt());
-
-        registry.fill(HIST("tracks/unlike/trackHits"), 0., 1.);
-        registry.fill(HIST("tracks/unlike/trackHits"), 1., track.hasITS() * 1.);
-        registry.fill(HIST("tracks/unlike/trackHits"), 2., track.hasTPC() * 1.);
-        registry.fill(HIST("tracks/unlike/trackHits"), 3., track.hasTRD() * 1.);
-        registry.fill(HIST("tracks/unlike/trackHits"), 4., track.hasTOF() * 1.);
-
-        registry.fill(HIST("tracks/unlike/dcaXYDG"), track.dcaXY());
-        registry.fill(HIST("tracks/unlike/ptTrkdcaXYDG"), track.pt(), track.dcaXY());
-        registry.fill(HIST("tracks/unlike/dcaZDG"), track.dcaZ());
-        registry.fill(HIST("tracks/unlike/ptTrkdcaZDG"), track.pt(), track.dcaZ());
-        registry.fill(HIST("tracks/unlike/TPCNCl"), track.tpcNClsFindable() - track.tpcNClsFindableMinusFound(), 1.);
-        registry.fill(HIST("tracks/unlike/TPCChi2NCl"), track.tpcChi2NCl(), 1.);
-
-        // fill nSigma histograms
-        registry.fill(HIST("tracks/unlike/nSigmaTPCPEl"), track.pt(), track.tpcNSigmaEl());
-        registry.fill(HIST("tracks/unlike/nSigmaTPCPPi"), track.pt(), track.tpcNSigmaPi());
-        registry.fill(HIST("tracks/unlike/nSigmaTPCPMu"), track.pt(), track.tpcNSigmaMu());
-        registry.fill(HIST("tracks/unlike/nSigmaTPCPKa"), track.pt(), track.tpcNSigmaKa());
-        registry.fill(HIST("tracks/unlike/nSigmaTPCPPr"), track.pt(), track.tpcNSigmaPr());
-
-        if (track.hasTOF()) {
-          //
-          LOGF(debug, "tofNSigmaPi %f", track.tofNSigmaPi());
-          registry.fill(HIST("tracks/unlike/nSigmaTOFPEl"), track.pt(), track.tofNSigmaEl());
-          registry.fill(HIST("tracks/unlike/nSigmaTOFPPi"), track.pt(), track.tofNSigmaPi());
-          registry.fill(HIST("tracks/unlike/nSigmaTOFPMu"), track.pt(), track.tofNSigmaMu());
-          registry.fill(HIST("tracks/unlike/nSigmaTOFPKa"), track.pt(), track.tofNSigmaKa());
-          registry.fill(HIST("tracks/unlike/nSigmaTOFPPr"), track.pt(), track.tofNSigmaPr());
-        }
-      }
-
-      // applicable to 2-track events - cut on angle between two tracks
-      if (anaPars.nCombine() == 2) {
-
-        auto ind1 = ivm.trkinds()[0];
-        auto trk1 = PVContributors.begin() + ind1;
-        auto v1 = TVector3(trk1.px(), trk1.py(), trk1.pz());
-
-        auto ind2 = ivm.trkinds()[1];
-        auto trk2 = PVContributors.begin() + ind2;
-        auto v2 = TVector3(trk2.px(), trk2.py(), trk2.pz());
-
-        // start of cut selection in reco. system
-        // cut on angle
-        auto angle = v1.Angle(v2);
-        LOGF(debug, "angle %f (%f / %f)", angle, anaPars.minAlpha(), anaPars.maxAlpha());
-        if (angle < anaPars.minAlpha() || angle > anaPars.maxAlpha()) {
-          continue;
-        }
-        // fill histograms
-        fillTwoProngHists(ivm, PVContributors, pidsel, true);
-      }
-      goodIVMs++;
-      // update system/IVMptSysDG
-      registry.fill(HIST("system/unlikeIVMptSysDG"), ivm.M(), ivm.Perp());
+    // fill the candidate histograms
+    if (exclusive[kUnlike]) {
+      fillCandidates<kUnlike>(cands[kUnlike], PVContributors);
     }
-    LOGF(debug, "goodIVMs %d", goodIVMs);
-    registry.fill(HIST("system/nUnlikeIVMs"), goodIVMs, 1.);
-
-    // process the like sign combinations
-    goodIVMs = 0;
-    for (auto ivm : pidsel.likeIVMs()) {
-      // cut on pt-system
-      if (ivm.Perp() < anaPars.minptsys() || ivm.Perp() > anaPars.maxptsys()) {
-        continue;
-      }
-
-      // loop over tracks of IVM and fill related histograms
-      for (auto ind : ivm.trkinds()) {
-        auto track = PVContributors.begin() + ind;
-        registry.fill(HIST("system/likeIVMptTrkDG"), ivm.M(), track.pt());
-
-        registry.fill(HIST("tracks/like/trackHits"), 0., 1.);
-        registry.fill(HIST("tracks/like/trackHits"), 1., track.hasITS() * 1.);
-        registry.fill(HIST("tracks/like/trackHits"), 2., track.hasTPC() * 1.);
-        registry.fill(HIST("tracks/like/trackHits"), 3., track.hasTRD() * 1.);
-        registry.fill(HIST("tracks/like/trackHits"), 4., track.hasTOF() * 1.);
-
-        registry.fill(HIST("tracks/like/dcaXYDG"), track.dcaXY());
-        registry.fill(HIST("tracks/like/ptTrkdcaXYDG"), track.pt(), track.dcaXY());
-        registry.fill(HIST("tracks/like/dcaZDG"), track.dcaZ());
-        registry.fill(HIST("tracks/like/ptTrkdcaZDG"), track.pt(), track.dcaZ());
-        registry.fill(HIST("tracks/like/TPCNCl"), track.tpcNClsFindable() - track.tpcNClsFindableMinusFound(), 1.);
-        registry.fill(HIST("tracks/like/TPCChi2NCl"), track.tpcChi2NCl(), 1.);
-
-        // fill nSigma histograms
-        registry.fill(HIST("tracks/like/nSigmaTPCPEl"), track.pt(), track.tpcNSigmaEl());
-        registry.fill(HIST("tracks/like/nSigmaTPCPPi"), track.pt(), track.tpcNSigmaPi());
-        registry.fill(HIST("tracks/like/nSigmaTPCPMu"), track.pt(), track.tpcNSigmaMu());
-        registry.fill(HIST("tracks/like/nSigmaTPCPKa"), track.pt(), track.tpcNSigmaKa());
-        registry.fill(HIST("tracks/like/nSigmaTPCPPr"), track.pt(), track.tpcNSigmaPr());
-
-        if (track.hasTOF()) {
-          //
-          LOGF(debug, "tofNSigmaPi %f", track.tofNSigmaPi());
-          registry.fill(HIST("tracks/like/nSigmaTOFPEl"), track.pt(), track.tofNSigmaEl());
-          registry.fill(HIST("tracks/like/nSigmaTOFPPi"), track.pt(), track.tofNSigmaPi());
-          registry.fill(HIST("tracks/like/nSigmaTOFPMu"), track.pt(), track.tofNSigmaMu());
-          registry.fill(HIST("tracks/like/nSigmaTOFPKa"), track.pt(), track.tofNSigmaKa());
-          registry.fill(HIST("tracks/like/nSigmaTOFPPr"), track.pt(), track.tofNSigmaPr());
-        }
-      }
-
-      // applicable to 2-track events - cut on angle between two tracks
-      if (anaPars.nCombine() == 2) {
-
-        auto ind1 = ivm.trkinds()[0];
-        auto trk1 = PVContributors.begin() + ind1;
-        auto v1 = TVector3(trk1.px(), trk1.py(), trk1.pz());
-
-        auto ind2 = ivm.trkinds()[1];
-        auto trk2 = PVContributors.begin() + ind2;
-        auto v2 = TVector3(trk2.px(), trk2.py(), trk2.pz());
-
-        // cut on angle
-        auto angle = v1.Angle(v2);
-        LOGF(debug, "angle %f (%f / %f)", angle, anaPars.minAlpha(), anaPars.maxAlpha());
-        if (angle < anaPars.minAlpha() || angle > anaPars.maxAlpha()) {
-          continue;
-        }
-        // fill histograms
-        fillTwoProngHists(ivm, PVContributors, pidsel, false);
-      }
-      goodIVMs++;
-
-      // update system/IVMptSysDG
-      registry.fill(HIST("system/likeIVMptSysDG"), ivm.M(), ivm.Perp());
-    }
-    registry.fill(HIST("system/nLikeIVMs"), goodIVMs, 1.);
-  }
-
-  // a function to fill 2Prong histograms
-  template <typename TTrack>
-  void fillTwoProngHists(DGParticle ivm, TTrack const& dgtracks, DGPIDSelector pidsel, bool UnlikeSign)
-  {
-    // process only events with 2 tracks
-    if (ivm.trkinds().size() != 2) {
-      return;
-    }
-
-    auto trk1 = dgtracks.begin() + ivm.trkinds()[0];
-    auto m1 = particleMass(pdg, pidsel.getAnaPars().PIDs()[0]);
-    TLorentzVector v1;
-    v1.SetXYZM(trk1.px(), trk1.py(), trk1.pz(), m1);
-    auto gv1 = TVector3(trk1.px(), trk1.py(), trk1.pz());
-    auto signalTPC1 = trk1.tpcSignal();
-    auto signalTOF1 = trk1.tofSignal() / 1.E4;
-
-    auto trk2 = dgtracks.begin() + ivm.trkinds()[1];
-    auto m2 = particleMass(pdg, pidsel.getAnaPars().PIDs()[1]);
-    TLorentzVector v2;
-    v2.SetXYZM(trk2.px(), trk2.py(), trk2.pz(), m2);
-    auto gv2 = TVector3(trk2.px(), trk2.py(), trk2.pz());
-    auto signalTPC2 = trk2.tpcSignal();
-    auto signalTOF2 = trk2.tofSignal() / 1.E4;
-
-    auto angle = gv1.Angle(gv2);
-
-    LOGF(debug, "TOF signals %f %f", signalTOF1, signalTOF2);
-
-    // update 2Prong histograms
-
-    if (UnlikeSign) {
-      // two-prong daughter track angle
-      registry.fill(HIST("2Prong/unlike/Angle"), angle, 1.);
-      registry.fill(HIST("2Prong/unlike/AngleIVM"), ivm.M(), angle, 1.);
-      registry.fill(HIST("2Prong/unlike/IVMass"), ivm.M(), 1.);
-      // daughter track features
-      registry.fill(HIST("2Prong/unlike/TPCChi2NCl1"), trk1.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/unlike/TPCChi2NCl2"), trk2.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/unlike/pt1eta1"), trk1.pt(), v1.Eta(), 1.);
-      registry.fill(HIST("2Prong/unlike/pt2eta2"), trk2.pt(), v2.Eta(), 1.);
-      // daughter track 1 v daughter track 2
-      registry.fill(HIST("2Prong/unlike/pt1pt2"), trk1.pt(), trk2.pt(), 1.);
-      registry.fill(HIST("2Prong/unlike/eta1Vseta2"), v1.Eta(), v2.Eta());
-      // daughter track features invariant mass
-      registry.fill(HIST("2Prong/unlike/pt1IVM"), ivm.M(), trk1.pt(), 1.);
-      registry.fill(HIST("2Prong/unlike/pt2IVM"), ivm.M(), trk2.pt(), 1.);
-      registry.fill(HIST("2Prong/unlike/eta1IVM"), ivm.M(), v1.Eta(), 1.);
-      registry.fill(HIST("2Prong/unlike/eta2IVM"), ivm.M(), v2.Eta(), 1.);
-      registry.fill(HIST("2Prong/unlike/chi2NCl1IVM"), ivm.M(), trk1.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/unlike/chi2NCl2IVM"), ivm.M(), trk2.tpcChi2NCl(), 1.);
-      // daughter track # TPC Clusters
-      auto nTPCCL = trk1.tpcNClsFindable() - trk1.tpcNClsFindableMinusFound();
-      registry.fill(HIST("2Prong/unlike/TPCNCl1"), nTPCCL, 1.);
-      registry.fill(HIST("2Prong/unlike/NCl1IVM"), ivm.M(), nTPCCL, 1.);
-      nTPCCL = trk2.tpcNClsFindable() - trk2.tpcNClsFindableMinusFound();
-      registry.fill(HIST("2Prong/unlike/TPCNCl2"), nTPCCL, 1.);
-      registry.fill(HIST("2Prong/unlike/NCl2IVM"), ivm.M(), nTPCCL, 1.);
-      // daughter track TPC features
-      registry.fill(HIST("2Prong/unlike/TPCsignal1"), trk1.tpcInnerParam(), signalTPC1);
-      registry.fill(HIST("2Prong/unlike/TPCsignal2"), trk2.tpcInnerParam(), signalTPC2);
-      registry.fill(HIST("2Prong/unlike/sig1VsSig2TPC"), signalTPC1, signalTPC2);
-      // daughter track TOF features - if defined
-      if (trk1.hasTOF()) {
-        registry.fill(HIST("2Prong/unlike/TOFsignal1"), v1.P(), signalTOF1);
-      }
-      if (trk2.hasTOF()) {
-        registry.fill(HIST("2Prong/unlike/TOFsignal2"), v2.P(), signalTOF2);
-      }
-      if (trk1.hasTOF() && trk2.hasTOF()) {
-        registry.fill(HIST("2Prong/unlike/sig1VsSig2TOF"), signalTOF1, signalTOF2);
-      }
-    } else {
-      // two-prong daughter track angle
-      registry.fill(HIST("2Prong/like/Angle"), angle, 1.);
-      registry.fill(HIST("2Prong/like/AngleIVM"), ivm.M(), angle, 1.);
-      registry.fill(HIST("2Prong/like/IVMass"), ivm.M(), 1.);
-
-      // daughter track features
-      registry.fill(HIST("2Prong/like/TPCChi2NCl1"), trk1.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/like/TPCChi2NCl2"), trk2.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/like/pt1eta1"), trk1.pt(), v1.Eta(), 1.);
-      registry.fill(HIST("2Prong/like/pt2eta2"), trk2.pt(), v2.Eta(), 1.);
-      // daughter track 1 v daughter track 2
-      registry.fill(HIST("2Prong/like/pt1pt2"), trk1.pt(), trk2.pt(), 1.);
-      registry.fill(HIST("2Prong/like/eta1Vseta2"), v1.Eta(), v2.Eta());
-      // daughter track features v invariant mass
-      registry.fill(HIST("2Prong/like/pt1IVM"), ivm.M(), trk1.pt(), 1.);
-      registry.fill(HIST("2Prong/like/pt2IVM"), ivm.M(), trk2.pt(), 1.);
-      registry.fill(HIST("2Prong/like/eta1IVM"), ivm.M(), v1.Eta(), 1.);
-      registry.fill(HIST("2Prong/like/eta2IVM"), ivm.M(), v2.Eta(), 1.);
-      registry.fill(HIST("2Prong/like/chi2NCl1IVM"), ivm.M(), trk1.tpcChi2NCl(), 1.);
-      registry.fill(HIST("2Prong/like/chi2NCl2IVM"), ivm.M(), trk2.tpcChi2NCl(), 1.);
-      // daughter track # TPC Clusters
-      auto nTPCCL = trk1.tpcNClsFindable() - trk1.tpcNClsFindableMinusFound();
-      registry.fill(HIST("2Prong/like/TPCNCl1"), nTPCCL, 1.);
-      registry.fill(HIST("2Prong/like/NCl1IVM"), ivm.M(), nTPCCL, 1.);
-      nTPCCL = trk2.tpcNClsFindable() - trk2.tpcNClsFindableMinusFound();
-      registry.fill(HIST("2Prong/like/TPCNCl2"), nTPCCL, 1.);
-      registry.fill(HIST("2Prong/like/NCl2IVM"), ivm.M(), nTPCCL, 1.);
-      // daughter track TPC features
-      registry.fill(HIST("2Prong/like/TPCsignal1"), trk1.tpcInnerParam(), signalTPC1);
-      registry.fill(HIST("2Prong/like/TPCsignal2"), trk2.tpcInnerParam(), signalTPC2);
-      registry.fill(HIST("2Prong/like/sig1VsSig2TPC"), signalTPC1, signalTPC2);
-      // daughter track TOF features - if defined
-      if (trk1.hasTOF()) {
-        registry.fill(HIST("2Prong/like/TOFsignal1"), v1.P(), signalTOF1);
-      }
-      if (trk2.hasTOF()) {
-        registry.fill(HIST("2Prong/like/TOFsignal2"), v2.P(), signalTOF2);
-      }
-      if (trk1.hasTOF() && trk2.hasTOF()) {
-        registry.fill(HIST("2Prong/like/sig1VsSig2TOF"), signalTOF1, signalTOF2);
-      }
+    if (exclusive[kLike]) {
+      fillCandidates<kLike>(cands[kLike], PVContributors);
     }
   }
 
