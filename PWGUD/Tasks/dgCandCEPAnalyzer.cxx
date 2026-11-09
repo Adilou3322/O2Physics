@@ -113,6 +113,7 @@ enum CandidateRejection {
   kCandPtSys,
   kCandAngle,
   kCandDCAxyPtDep,
+  kCandDCAzPtDep,
   kCandAccepted,
   kNCandRejection
 };
@@ -129,6 +130,7 @@ enum TrackRejection {
   kTrkDCAz,
   kTrkPID,
   kTrkDCAxyPtDep,
+  kTrkDCAzPtDep,
   kTrkAccepted,
   kNTrkRejection
 };
@@ -165,6 +167,12 @@ struct DGCandCEPAnalyzer {
   Configurable<float> dcaXYPtDepP0{"dcaXYPtDepP0", 0.0105, "pT-dependent DCAxy cut: constant term p0 (cm)"};
   Configurable<float> dcaXYPtDepP1{"dcaXYPtDepP1", 0.035, "pT-dependent DCAxy cut: coefficient p1 (cm)"};
   Configurable<float> dcaXYPtDepP2{"dcaXYPtDepP2", 1.1, "pT-dependent DCAxy cut: exponent p2"};
+
+  // pT-dependent DCAz cut on the candidate daughters: |DCAz| < p0 + p1 / pT^p2
+  Configurable<bool> applyPtDepDCAz{"applyPtDepDCAz", false, "Apply the pT-dependent DCAz cut to all candidate daughters"};
+  Configurable<float> dcaZPtDepP0{"dcaZPtDepP0", 0.0105, "pT-dependent DCAz cut: constant term p0 (cm)"};
+  Configurable<float> dcaZPtDepP1{"dcaZPtDepP1", 0.035, "pT-dependent DCAz cut: coefficient p1 (cm)"};
+  Configurable<float> dcaZPtDepP2{"dcaZPtDepP2", 1.1, "pT-dependent DCAz cut: exponent p2"};
 
   // ccdb
   Service<o2::ccdb::BasicCCDBManager> ccdb;
@@ -225,6 +233,7 @@ struct DGCandCEPAnalyzer {
     LorentzVector p4;
     float maxDCAxy = 0.;          // maximum |DCAxy| of the daughters
     bool passesPtDepDCAxy = true; // all daughters pass the pT-dependent DCAxy cut
+    bool passesPtDepDCAz = true;  // all daughters pass the pT-dependent DCAz cut
   };
 
   // per-event information used when filling the candidate histograms
@@ -304,7 +313,7 @@ struct DGCandCEPAnalyzer {
       registry.add("stat/nFwdTracks", "Number of forward tracks of events passing the FIT veto", {HistType::kTH1F, {{21, -0.5, 20.5}}});
 
       // candidate rejection counter: first failed candidate cut
-      const std::array<std::string, kNCandRejection> candidateCuts = {"All", "PtSys", "Angle", "DCAxyPtDep", "Accepted"};
+      const std::array<std::string, kNCandRejection> candidateCuts = {"All", "PtSys", "Angle", "DCAxyPtDep", "DCAzPtDep", "Accepted"};
       for (const auto& sign : kSign) {
         auto hCandidateCuts = registry.add<TH1>(("stat/" + std::string(sign) + "hCandidateCuts").c_str(), "Candidate rejections (first failed cut);;NCandidates", HistType::kTH1I, {{kNCandRejection, 0., static_cast<double>(kNCandRejection)}});
         for (int i = 0; i < kNCandRejection; i++) {
@@ -326,7 +335,7 @@ struct DGCandCEPAnalyzer {
       }
 
       // track rejection counter: first failed cut versus PID hypothesis
-      const std::array<std::string, kNTrkRejection> trackCuts = {"All", "TPCRequired", "TPCNCl", "TPCChi2NCl", "Pt", "Eta", "DCAxy", "DCAz", "PID", "DCAxyPtDep", "Accepted"};
+      const std::array<std::string, kNTrkRejection> trackCuts = {"All", "TPCRequired", "TPCNCl", "TPCChi2NCl", "Pt", "Eta", "DCAxy", "DCAz", "PID", "DCAxyPtDep", "DCAzPtDep", "Accepted"};
       const int nHypos = static_cast<int>(anaPars.nCombine());
       auto hTrackRejection = registry.add<TH2>("stat/hTrackRejection", "Track rejections (first failed cut);;PID hypothesis", HistType::kTH2I, {{kNTrkRejection, 0., static_cast<double>(kNTrkRejection)}, {nHypos, -0.5, nHypos - 0.5}});
       for (int i = 0; i < kNTrkRejection; i++) {
@@ -498,9 +507,11 @@ struct DGCandCEPAnalyzer {
       result = kTrkAccepted;
     }
 
-    // pT-dependent DCAxy cut of this task, applied after the selector cuts
+    // pT-dependent DCA cuts of this task, applied after the selector cuts
     if (result == kTrkAccepted && !passesPtDepDCAxy(track)) {
       result = kTrkDCAxyPtDep;
+    } else if (result == kTrkAccepted && !passesPtDepDCAz(track)) {
+      result = kTrkDCAzPtDep;
     }
     return result;
   }
@@ -514,6 +525,17 @@ struct DGCandCEPAnalyzer {
     }
     auto maxDCAxy = dcaXYPtDepP0 + dcaXYPtDepP1 / std::pow(track.pt(), static_cast<float>(dcaXYPtDepP2));
     return std::abs(track.dcaXY()) < maxDCAxy;
+  }
+
+  // pT-dependent DCAz cut: |DCAz| < p0 + p1 / pT^p2
+  template <typename TTrack>
+  bool passesPtDepDCAz(TTrack const& track)
+  {
+    if (!applyPtDepDCAz) {
+      return true;
+    }
+    auto maxDCAz = dcaZPtDepP0 + dcaZPtDepP1 / std::pow(track.pt(), static_cast<float>(dcaZPtDepP2));
+    return std::abs(track.dcaZ()) < maxDCAz;
   }
 
   // build a candidate from the track indices of a DGParticle; masses follow the order of the PID hypotheses
@@ -530,6 +552,7 @@ struct DGCandCEPAnalyzer {
       cand.p4 += daughter;
       cand.maxDCAxy = std::max(cand.maxDCAxy, std::abs(track.dcaXY()));
       cand.passesPtDepDCAxy = cand.passesPtDepDCAxy && passesPtDepDCAxy(track);
+      cand.passesPtDepDCAz = cand.passesPtDepDCAz && passesPtDepDCAz(track);
     }
     return cand;
   }
@@ -549,9 +572,12 @@ struct DGCandCEPAnalyzer {
         return kCandAngle;
       }
     }
-    // pT-dependent DCAxy cut on all daughters
+    // pT-dependent DCA cuts on all daughters
     if (!cand.passesPtDepDCAxy) {
       return kCandDCAxyPtDep;
+    }
+    if (!cand.passesPtDepDCAz) {
+      return kCandDCAzPtDep;
     }
     return kCandAccepted;
   }
