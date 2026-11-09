@@ -174,18 +174,25 @@ struct DGCandCEPAnalyzer {
   DGAnaparHolder anaPars = DGAnaparHolder();
   Configurable<DGAnaparHolder> DGPars{"anaPars", {}, "Analysis parameters"};
 
-  ConfigurableAxis IVMAxis{"IVMAxis", {350, 0.0, 3.5}, ""};
-  ConfigurableAxis ptAxis{"ptAxis", {250, 0.0, 2.5}, ""};
-  ConfigurableAxis pAxis{"pAxis", {1000, 0., 10.}, ""};
-  ConfigurableAxis nsTOFAxis{"nsTOFAxis", {100, -100.0, 100.0}, ""};
-  ConfigurableAxis nsTPCAxis{"nsTPCAxis", {100, -20.0, 20.0}, ""};
-  ConfigurableAxis DcaAxis{"DcaAxis", {100, -0.5, 0.5}, ""};
-  ConfigurableAxis etaAxis{"etaAxis", {200, -2.0, 2.0}, ""};
-  ConfigurableAxis rapAxis{"rapAxis", {200, -2.0, 2.0}, ""};
-  ConfigurableAxis angleAxis{"angleAxis", {175, -0.2, 3.3}, ""};
-  ConfigurableAxis maxDcaAxis{"maxDcaAxis", {100, 0.0, 0.1}, ""};
-  ConfigurableAxis dcaProdAxis{"dcaProdAxis", {200, -0.0025, 0.0025}, ""};
-  ConfigurableAxis occupancyAxis{"occupancyAxis", {100, 0., 2000.}, ""};
+  // default binning is optimised for 2-prong pi pi candidates
+  ConfigurableAxis IVMAxis{"IVMAxis", {550, 0.25, 3.0}, "Invariant mass of the candidates"};
+  ConfigurableAxis pairMassAxis{"pairMassAxis", {375, 0.25, 4.0}, "Invariant mass of daughter pairs in 4-prong candidates"};
+  ConfigurableAxis ptAxis{"ptAxis", {400, 0.0, 4.0}, "System and track transverse momentum"};
+  ConfigurableAxis pAxis{"pAxis", {250, 0., 5.}, "Track momentum at the TPC inner wall"};
+  ConfigurableAxis nsTOFAxis{"nsTOFAxis", {320, -80.0, 80.0}, "TOF n sigma"};
+  ConfigurableAxis nsTPCAxis{"nsTPCAxis", {300, -15.0, 15.0}, "TPC n sigma"};
+  ConfigurableAxis DcaAxis{"DcaAxis", {200, -0.1, 0.1}, "Track DCAxy and DCAz"};
+  ConfigurableAxis etaAxis{"etaAxis", {100, -1.0, 1.0}, "Track pseudorapidity"};
+  ConfigurableAxis rapAxis{"rapAxis", {100, -1.0, 1.0}, "System rapidity"};
+  ConfigurableAxis angleAxis{"angleAxis", {160, 0.0, 3.2}, "Opening angle of 2-prong candidates"};
+  ConfigurableAxis maxDcaAxis{"maxDcaAxis", {100, 0.0, 0.1}, "Maximum |DCAxy| of the daughters"};
+  ConfigurableAxis dcaProdAxis{"dcaProdAxis", {200, -0.001, 0.001}, "DCAxy1 * DCAxy2 of 2-prong candidates"};
+  ConfigurableAxis occupancyAxis{"occupancyAxis", {105, -50., 1000.}, "Track occupancy in time range, -1: not available"};
+  ConfigurableAxis tpcSignalAxis{"tpcSignalAxis", {300, 0., 300.}, "TPC dE/dx"};
+  ConfigurableAxis tofSignalAxis{"tofSignalAxis", {700, -2., 5.}, "TOF signal / 1E4"};
+  ConfigurableAxis nClTPCAxis{"nClTPCAxis", {160, 0., 160.}, "Number of found TPC clusters"};
+  ConfigurableAxis chi2Axis{"chi2Axis", {100, 0., 10.}, "TPC chi2 per cluster"};
+  ConfigurableAxis fitAmpAxis{"fitAmpAxis", {501, -2., 1000.}, "Total FIT amplitude, -1: no signal"};
 
   // PID and goodRun selector
   DGPIDSelector pidsel = DGPIDSelector();
@@ -259,6 +266,12 @@ struct DGCandCEPAnalyzer {
     const AxisSpec axisMaxDca{maxDcaAxis, "max |DCA_{xy}| of daughters (cm)"};
     const AxisSpec axisDcaProd{dcaProdAxis, "DCA_{xy,1} #times DCA_{xy,2} (cm^{2})"};
     const AxisSpec axisOccupancy{occupancyAxis, "occupancy in time range"};
+    const AxisSpec axisPairMass{pairMassAxis, "M_{pair} (GeV/c^{2})"};
+    const AxisSpec axisTPCSignal{tpcSignalAxis, "TPC dE/dx"};
+    const AxisSpec axisTOFSignal{tofSignalAxis, "TOF signal"};
+    const AxisSpec axisNClTPC{nClTPCAxis, "N_{cl} TPC"};
+    const AxisSpec axisChi2{chi2Axis, "#chi^{2}/N_{cl} TPC"};
+    const AxisSpec axisFITAmp{fitAmpAxis, "total amplitude"};
 
     if (context.mOptions.get<bool>("processReco")) {
       // event selection counter (signal chain: unlike-sign candidates)
@@ -332,11 +345,11 @@ struct DGCandCEPAnalyzer {
       // FIT signals, before and after the event selection
       for (const auto& qa : kFITQA) {
         const std::string dir(qa);
-        registry.add((dir + "FT0AAmplitude").c_str(), "Total amplitude in FT0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-        registry.add((dir + "FT0CAmplitude").c_str(), "Total amplitude in FT0C", {HistType::kTH1F, {{5000, 0., 5000.}}});
-        registry.add((dir + "FV0AAmplitude").c_str(), "Total amplitude in FV0A", {HistType::kTH1F, {{5000, 0., 5000.}}});
-        registry.add((dir + "FDDAAmplitude").c_str(), "Total amplitude in FDDA", {HistType::kTH1F, {{5000, 0., 5000.}}});
-        registry.add((dir + "FDDCAmplitude").c_str(), "Total amplitude in FDDC", {HistType::kTH1F, {{5000, 0., 5000.}}});
+        registry.add((dir + "FT0AAmplitude").c_str(), "Total amplitude in FT0A", {HistType::kTH1F, {axisFITAmp}});
+        registry.add((dir + "FT0CAmplitude").c_str(), "Total amplitude in FT0C", {HistType::kTH1F, {axisFITAmp}});
+        registry.add((dir + "FV0AAmplitude").c_str(), "Total amplitude in FV0A", {HistType::kTH1F, {axisFITAmp}});
+        registry.add((dir + "FDDAAmplitude").c_str(), "Total amplitude in FDDA", {HistType::kTH1F, {axisFITAmp}});
+        registry.add((dir + "FDDCAmplitude").c_str(), "Total amplitude in FDDC", {HistType::kTH1F, {axisFITAmp}});
         registry.add((dir + "BBFV0A").c_str(), "FV0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
         registry.add((dir + "BBFT0A").c_str(), "FT0A signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
         registry.add((dir + "BBFT0C").c_str(), "FT0C signal in neighbouring BCs", {HistType::kTH1F, {{32, -16.5, 15.5}}});
@@ -377,8 +390,8 @@ struct DGCandCEPAnalyzer {
         registry.add((trk + "trackHits").c_str(), "track hits in various detectors", {HistType::kTH1F, {{5, -0.5, 4.5}}});
         registry.add((trk + "dcaXYDG").c_str(), "dcaxy in dg candidates", {HistType::kTH1F, {axisDcaXY}});
         registry.add((trk + "dcaZDG").c_str(), "dcaz in dg candidates", {HistType::kTH1F, {axisDcaZ}});
-        registry.add((trk + "TPCNCl").c_str(), "number of found tpc clusters", {HistType::kTH1F, {{200, 0., 200.}}});
-        registry.add((trk + "TPCChi2NCl").c_str(), "tpc chi2 per cluster of tracks", {HistType::kTH1F, {{200, 0., 50.}}});
+        registry.add((trk + "TPCNCl").c_str(), "number of found tpc clusters", {HistType::kTH1F, {axisNClTPC}});
+        registry.add((trk + "TPCChi2NCl").c_str(), "tpc chi2 per cluster of tracks", {HistType::kTH1F, {axisChi2}});
         registry.add((trk + "ptTrkdcaXYDG").c_str(), "dcaxy versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaXY}});
         registry.add((trk + "ptTrkdcaZDG").c_str(), "dcaz versus track #it{p_{t}} in dg candidates", {HistType::kTH2F, {axispt, axisDcaZ}});
         registry.add((trk + "ptEta").c_str(), "#it{p_{T}} versus eta of candidate daughters", {HistType::kTH2F, {axispt, axisEta}});
@@ -386,16 +399,16 @@ struct DGCandCEPAnalyzer {
         // 2-prong specific histograms
         if (anaPars.nCombine() == 2) {
           const std::string two = "2Prong/" + std::string(sign);
-          registry.add((two + "TPCNCl1").c_str(), "Number of found TPC clusters of track 1", {HistType::kTH1F, {{200, 0., 200.}}});
-          registry.add((two + "TPCNCl2").c_str(), "Number of found TPC clusters of track 2", {HistType::kTH1F, {{200, 0., 200.}}});
-          registry.add((two + "TPCChi2NCl1").c_str(), "TPC chi2 of track 1", {HistType::kTH1F, {{100, 0., 5.}}});
-          registry.add((two + "TPCChi2NCl2").c_str(), "TPC chi2 of track 2", {HistType::kTH1F, {{100, 0., 5.}}});
-          registry.add((two + "TPCsignal1").c_str(), "TPC signal of track 1", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-          registry.add((two + "TPCsignal2").c_str(), "TPC signal of track 2", {HistType::kTH2F, {axisP, {5000, 0., 500.}}});
-          registry.add((two + "sig1VsSig2TPC").c_str(), "TPC signals of track 1 versus track 2", {HistType::kTH2F, {{300, 0., 150.}, {300, 0., 150.}}});
-          registry.add((two + "TOFsignal1").c_str(), "TOF signal of track 1", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-          registry.add((two + "TOFsignal2").c_str(), "TOF signal of track 2", {HistType::kTH2F, {axisP, {2000, -5., 5.}}});
-          registry.add((two + "sig1VsSig2TOF").c_str(), "TOF signals of track 1 versus track 2", {HistType::kTH2F, {{1000, -5., 5.}, {1000, -5., 5.}}});
+          registry.add((two + "TPCNCl1").c_str(), "Number of found TPC clusters of track 1", {HistType::kTH1F, {axisNClTPC}});
+          registry.add((two + "TPCNCl2").c_str(), "Number of found TPC clusters of track 2", {HistType::kTH1F, {axisNClTPC}});
+          registry.add((two + "TPCChi2NCl1").c_str(), "TPC chi2 of track 1", {HistType::kTH1F, {axisChi2}});
+          registry.add((two + "TPCChi2NCl2").c_str(), "TPC chi2 of track 2", {HistType::kTH1F, {axisChi2}});
+          registry.add((two + "TPCsignal1").c_str(), "TPC signal of track 1", {HistType::kTH2F, {axisP, axisTPCSignal}});
+          registry.add((two + "TPCsignal2").c_str(), "TPC signal of track 2", {HistType::kTH2F, {axisP, axisTPCSignal}});
+          registry.add((two + "sig1VsSig2TPC").c_str(), "TPC signals of track 1 versus track 2", {HistType::kTH2F, {axisTPCSignal, axisTPCSignal}});
+          registry.add((two + "TOFsignal1").c_str(), "TOF signal of track 1", {HistType::kTH2F, {axisP, axisTOFSignal}});
+          registry.add((two + "TOFsignal2").c_str(), "TOF signal of track 2", {HistType::kTH2F, {axisP, axisTOFSignal}});
+          registry.add((two + "sig1VsSig2TOF").c_str(), "TOF signals of track 1 versus track 2", {HistType::kTH2F, {axisTOFSignal, axisTOFSignal}});
           registry.add((two + "eta1Vseta2").c_str(), "etas of track 1 versus track 2", {HistType::kTH2F, {axisEta, axisEta}});
           registry.add((two + "pt1pt2").c_str(), "#it{p_{T}} of track 1 versus track 2", {HistType::kTH2F, {axispt, axispt}});
           registry.add((two + "pt1eta1").c_str(), "#it{p_{T}} versus eta of track 1", {HistType::kTH2F, {axispt, axisEta}});
@@ -407,10 +420,10 @@ struct DGCandCEPAnalyzer {
           registry.add((two + "pt2IVM").c_str(), "#it{p_{T}} of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axispt}});
           registry.add((two + "eta1IVM").c_str(), "eta of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
           registry.add((two + "eta2IVM").c_str(), "eta of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisEta}});
-          registry.add((two + "chi2NCl1IVM").c_str(), "TPC chi2 of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-          registry.add((two + "chi2NCl2IVM").c_str(), "TPC chi2 of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {100, 0, 5.0}}});
-          registry.add((two + "NCl1IVM").c_str(), "Number of found TPC clusters of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
-          registry.add((two + "NCl2IVM").c_str(), "Number of found TPC clusters of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, {200, 0, 200.}}});
+          registry.add((two + "chi2NCl1IVM").c_str(), "TPC chi2 of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisChi2}});
+          registry.add((two + "chi2NCl2IVM").c_str(), "TPC chi2 of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisChi2}});
+          registry.add((two + "NCl1IVM").c_str(), "Number of found TPC clusters of track 1 versus invariant mass", {HistType::kTH2F, {axisIVM, axisNClTPC}});
+          registry.add((two + "NCl2IVM").c_str(), "Number of found TPC clusters of track 2 versus invariant mass", {HistType::kTH2F, {axisIVM, axisNClTPC}});
         }
 
         // 4-prong specific histograms
@@ -418,9 +431,9 @@ struct DGCandCEPAnalyzer {
           const std::string four = "4Prong/" + std::string(sign);
           registry.add((four + "IVMass").c_str(), "invariant mass", {HistType::kTH1F, {axisIVM}});
           registry.add((four + "IVMpt").c_str(), "Invariant mass versus system #it{p_{T}}", {HistType::kTH2F, {axisIVM, axispt}});
-          registry.add((four + "mPair").c_str(), "Invariant mass of all opposite-sign daughter pairs", {HistType::kTH1F, {axisIVM}});
-          registry.add((four + "mPairIVM").c_str(), "Opposite-sign pair mass versus invariant mass", {HistType::kTH2F, {axisIVM, axisIVM}});
-          registry.add((four + "m12m34").c_str(), "Masses of the two neutral pairs (both pairings);M_{12} (GeV/c^{2});M_{34} (GeV/c^{2})", {HistType::kTH2F, {axisIVM, axisIVM}});
+          registry.add((four + "mPair").c_str(), "Invariant mass of all opposite-sign daughter pairs", {HistType::kTH1F, {axisPairMass}});
+          registry.add((four + "mPairIVM").c_str(), "Opposite-sign pair mass versus invariant mass", {HistType::kTH2F, {axisIVM, axisPairMass}});
+          registry.add((four + "m12m34").c_str(), "Masses of the two neutral pairs (both pairings);M_{12} (GeV/c^{2});M_{34} (GeV/c^{2})", {HistType::kTH2F, {axisPairMass, axisPairMass}});
         }
       }
     }
@@ -444,7 +457,7 @@ struct DGCandCEPAnalyzer {
     registry.fill(HIST(kFITQA[I]) + HIST("FV0AAmplitude"), dgcand.totalFV0AmplitudeA(), 1.);
     registry.fill(HIST(kFITQA[I]) + HIST("FDDAAmplitude"), dgcand.totalFDDAmplitudeA(), 1.);
     registry.fill(HIST(kFITQA[I]) + HIST("FDDCAmplitude"), dgcand.totalFDDAmplitudeC(), 1.);
-    for (auto bit = 0; bit < 33; bit++) {
+    for (auto bit = 0; bit < 32; bit++) {
       registry.fill(HIST(kFITQA[I]) + HIST("BBFV0A"), bit - 16, TESTBIT(dgcand.bbFV0Apf(), bit));
       registry.fill(HIST(kFITQA[I]) + HIST("BBFT0A"), bit - 16, TESTBIT(dgcand.bbFT0Apf(), bit));
       registry.fill(HIST(kFITQA[I]) + HIST("BBFT0C"), bit - 16, TESTBIT(dgcand.bbFT0Cpf(), bit));
