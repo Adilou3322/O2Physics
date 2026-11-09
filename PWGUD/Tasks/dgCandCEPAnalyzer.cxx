@@ -185,7 +185,7 @@ struct DGCandCEPAnalyzer {
   ConfigurableAxis tofSignalAxis{"tofSignalAxis", {700, -2., 5.}, "TOF signal / 1E4"};
   ConfigurableAxis nClTPCAxis{"nClTPCAxis", {160, 0., 160.}, "Number of found TPC clusters"};
   ConfigurableAxis chi2Axis{"chi2Axis", {100, 0., 10.}, "TPC chi2 per cluster"};
-  ConfigurableAxis fitAmpAxis{"fitAmpAxis", {501, -2., 1000.}, "Total FIT amplitude, -1: no signal"};
+  ConfigurableAxis fitAmpAxis{"fitAmpAxis", {2000, 0., 20000.}, "Total FIT amplitude, no signal (-1) goes to the underflow"};
 
   // PID and goodRun selector
   DGPIDSelector pidsel = DGPIDSelector();
