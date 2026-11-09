@@ -71,7 +71,51 @@ enum ExclusivityMode {
   kInclusive = 0,       // no requirement
   kSingleCandidate = 1, // exactly one candidate left after the candidate cuts
   kAllPVTracks = 2,     // the candidate uses all PV tracks
-  kNoExtraTracks = 3    // kAllPVTracks and no additional non-PV tracks
+  kNoExtraTracks = 3    // kAllPVTracks and at most maxExtraTracks good-quality non-PV tracks
+};
+
+// bins of the event selection counter
+enum EventSelection {
+  kEvAll = 0,
+  kEvBBCollision,
+  kEvDGClass,
+  kEvPVTracksMatch,
+  kEvNTracks,
+  kEvNetCharge,
+  kEvPrimTrackWithTOF,
+  kEvFITVeto,
+  kEvFwdTrackVeto,
+  kEvQuality,
+  kEvHasCandidate,
+  kEvCandidateCuts,
+  kEvExclusive,
+  kNEvSelection
+};
+
+// bins of the event quality counter, each requirement is evaluated independently
+enum EventQuality {
+  kEqAll = 0,
+  kEqNoCollInRofStandard,
+  kEqNoCollInTimeRangeStandard,
+  kEqNoHighMultCollInPrevRof,
+  kEqNoSameBunchPileup,
+  kEqNoTFBorder,
+  kEqNoITSROFBorder,
+  kEqVertexITSTPC,
+  kEqOccupancy,
+  kEqAccepted,
+  kNEventQuality
+};
+
+// bins of the candidate rejection counter
+enum CandidateRejection {
+  kCandAll = 0,
+  kCandPtSys,
+  kCandAngle,
+  kCandMaxDCAxy,
+  kCandDCAxyProduct,
+  kCandAccepted,
+  kNCandRejection
 };
 
 // bins of the track rejection counter, in the order of the cuts in DGPIDSelector::isGoodTrack
@@ -94,9 +138,31 @@ struct DGCandCEPAnalyzer {
 
   // configurables
   Configurable<bool> verbose{"Verbose", false, "Additional printouts"};
-  Configurable<int> exclusivityMode{"exclusivityMode", 2, "0: inclusive, 1: single candidate after candidate cuts, 2: candidate uses all PV tracks, 3: as 2 and no non-PV tracks"};
+  Configurable<int> exclusivityMode{"exclusivityMode", 2, "0: inclusive, 1: single candidate after candidate cuts, 2: candidate uses all PV tracks, 3: as 2 and at most maxExtraTracks good non-PV tracks"};
   Configurable<int> candCaseSel{"CandCase", 0, "0: all Cands, 1: only ColCands,2: only BCCands"};
   Configurable<std::string> goodRunsFile{"goodRunsFile", {}, "json with list of good runs"};
+
+  // event quality and pile-up selection (event selection bits stored in UDCollisionSelExtras)
+  // kIsGoodZvtxFT0vsPV is not offered: it requires an FT0 signal, which is vetoed in DG events
+  Configurable<bool> requireNoCollInRofStandard{"requireNoCollInRofStandard", true, "Reject events with another collision in the same ITS readout frame (kNoCollInRofStandard)"};
+  Configurable<bool> requireNoCollInTimeRangeStandard{"requireNoCollInTimeRangeStandard", false, "Reject events with another collision in the standard time range (kNoCollInTimeRangeStandard)"};
+  Configurable<bool> requireNoHighMultCollInPrevRof{"requireNoHighMultCollInPrevRof", false, "Reject events with a high multiplicity collision in the previous ITS readout frame (kNoHighMultCollInPrevRof)"};
+  Configurable<bool> requireNoSameBunchPileup{"requireNoSameBunchPileup", false, "Reject same bunch pile-up (kNoSameBunchPileup)"};
+  Configurable<bool> requireNoTFBorder{"requireNoTFBorder", false, "Reject events at the time frame border (kNoTimeFrameBorder)"};
+  Configurable<bool> requireNoITSROFBorder{"requireNoITSROFBorder", false, "Reject events at the ITS readout frame border (kNoITSROFrameBorder)"};
+  Configurable<bool> requireVertexITSTPC{"requireVertexITSTPC", false, "Require at least one ITS-TPC track in the vertex (kIsVertexITSTPC)"};
+  Configurable<int> maxOccupancyInTime{"maxOccupancyInTime", -1, "Maximum track occupancy in the time range, -1: no cut"};
+
+  // forward (muon arm) tracks
+  Configurable<int> maxFwdTracks{"maxFwdTracks", -1, "Maximum number of forward tracks associated to the event, -1: no cut"};
+
+  // non-PV tracks stored with the event (only available if the producer ran with saveAllTracks)
+  Configurable<int> maxExtraTracks{"maxExtraTracks", 0, "exclusivityMode 3: maximum number of good-quality non-PV tracks"};
+  Configurable<int> extraTrackMinTPCNCl{"extraTrackMinTPCNCl", 50, "Minimum number of found TPC clusters of a good-quality non-PV track (ITS and TPC are required)"};
+
+  // topological candidate cuts
+  Configurable<float> maxDaughterDCAxy{"maxDaughterDCAxy", -1., "Maximum |DCAxy| of all candidate daughters (cm), < 0: no cut"};
+  Configurable<float> minDCAxyProduct{"minDCAxyProduct", -1., "2-prong candidates: minimum DCAxy1 * DCAxy2 (cm^2), >= 0: no cut"};
 
   // ccdb
   Service<o2::ccdb::BasicCCDBManager> ccdb;
@@ -117,6 +183,9 @@ struct DGCandCEPAnalyzer {
   ConfigurableAxis etaAxis{"etaAxis", {200, -2.0, 2.0}, ""};
   ConfigurableAxis rapAxis{"rapAxis", {200, -2.0, 2.0}, ""};
   ConfigurableAxis angleAxis{"angleAxis", {175, -0.2, 3.3}, ""};
+  ConfigurableAxis maxDcaAxis{"maxDcaAxis", {100, 0.0, 0.1}, ""};
+  ConfigurableAxis dcaProdAxis{"dcaProdAxis", {200, -0.0025, 0.0025}, ""};
+  ConfigurableAxis occupancyAxis{"occupancyAxis", {100, 0., 2000.}, ""};
 
   // PID and goodRun selector
   DGPIDSelector pidsel = DGPIDSelector();
@@ -134,17 +203,26 @@ struct DGCandCEPAnalyzer {
     "registry",
     {}};
 
-  using UDCollisionsFull = soa::Join<aod::UDCollisions, aod::UDCollisionsSels>;
+  using UDCollisionsFull = soa::Join<aod::UDCollisions, aod::UDCollisionsSels, aod::UDCollisionSelExtras>;
   using UDCollisionFull = UDCollisionsFull::iterator;
   using UDTracksFull = soa::Join<aod::UDTracks, aod::UDTracksDCA, aod::UDTracksPID, aod::UDTracksExtra, aod::UDTracksFlags>;
 
   using LorentzVector = ROOT::Math::PxPyPzMVector;
 
   // a reconstructed candidate: track indices (w.r.t. PV contributors), daughter 4-vectors and their sum
+  // the daughters are PV tracks; V0 legs can be added here once a UD V0 table is available
   struct Candidate {
     std::vector<int> trkinds;
     std::vector<LorentzVector> daughters;
     LorentzVector p4;
+    float maxDCAxy = 0.;     // maximum |DCAxy| of the daughters
+    float dcaXYProduct = 0.; // DCAxy1 * DCAxy2, 2-prong candidates only
+  };
+
+  // per-event information used when filling the candidate histograms
+  struct EventInfo {
+    int occupancy = 0;
+    int noCollInRof = 1;
   };
 
   void init(InitContext& context)
@@ -178,10 +256,13 @@ struct DGCandCEPAnalyzer {
     const AxisSpec axisRap{rapAxis, "y"};
     const AxisSpec axisP{pAxis, "p_{TPC Inner.} (GeV/c)"};
     const AxisSpec axisAngle{angleAxis, "(#alpha) (rad)"};
+    const AxisSpec axisMaxDca{maxDcaAxis, "max |DCA_{xy}| of daughters (cm)"};
+    const AxisSpec axisDcaProd{dcaProdAxis, "DCA_{xy,1} #times DCA_{xy,2} (cm^{2})"};
+    const AxisSpec axisOccupancy{occupancyAxis, "occupancy in time range"};
 
     if (context.mOptions.get<bool>("processReco")) {
       // event selection counter (signal chain: unlike-sign candidates)
-      const std::vector<std::string> selectionCuts = {
+      const std::array<std::string, kNEvSelection> selectionCuts = {
         "NoSelection",
         "BBCollisions",
         "DGClass",
@@ -190,13 +271,39 @@ struct DGCandCEPAnalyzer {
         "NetChargeCut",
         "PrimTrackWithTOF",
         "FITVeto",
+        "FwdTrackVeto",
+        "EventQuality",
         "HasCandidate",
         "CandidateCuts",
         "Exclusive"};
-      auto hSelectionCounter = registry.add<TH1>("stat/hSelectionCounter", "hSelectionCounter;;NEvents", HistType::kTH1I, {{static_cast<int>(selectionCuts.size()), 0., static_cast<double>(selectionCuts.size())}});
-      for (std::size_t i = 0; i < selectionCuts.size(); i++) {
+      auto hSelectionCounter = registry.add<TH1>("stat/hSelectionCounter", "hSelectionCounter;;NEvents", HistType::kTH1I, {{kNEvSelection, 0., static_cast<double>(kNEvSelection)}});
+      for (int i = 0; i < kNEvSelection; i++) {
         hSelectionCounter->GetXaxis()->SetBinLabel(i + 1, selectionCuts[i].c_str());
       }
+
+      // event quality counter: events failing each requirement, evaluated independently of the configuration
+      const std::array<std::string, kNEventQuality> qualityCuts = {"All", "CollInRof", "CollInTimeRange", "HighMultCollInPrevRof", "SameBunchPileup", "TFBorder", "ITSROFBorder", "NoVertexITSTPC", "Occupancy", "Accepted"};
+      auto hEventQuality = registry.add<TH1>("stat/hEventQuality", "Events failing each quality requirement;;NEvents", HistType::kTH1I, {{kNEventQuality, 0., static_cast<double>(kNEventQuality)}});
+      for (int i = 0; i < kNEventQuality; i++) {
+        hEventQuality->GetXaxis()->SetBinLabel(i + 1, qualityCuts[i].c_str());
+      }
+      registry.add("stat/occupancy", "Track occupancy in time range of events passing the FIT veto", {HistType::kTH1F, {axisOccupancy}});
+      registry.add("stat/nFwdTracks", "Number of forward tracks of events passing the FIT veto", {HistType::kTH1F, {{21, -0.5, 20.5}}});
+
+      // candidate rejection counter: first failed candidate cut
+      const std::array<std::string, kNCandRejection> candidateCuts = {"All", "PtSys", "Angle", "MaxDCAxy", "DCAxyProduct", "Accepted"};
+      for (const auto& sign : kSign) {
+        auto hCandidateCuts = registry.add<TH1>(("stat/" + std::string(sign) + "hCandidateCuts").c_str(), "Candidate rejections (first failed cut);;NCandidates", HistType::kTH1I, {{kNCandRejection, 0., static_cast<double>(kNCandRejection)}});
+        for (int i = 0; i < kNCandRejection; i++) {
+          hCandidateCuts->GetXaxis()->SetBinLabel(i + 1, candidateCuts[i].c_str());
+        }
+      }
+
+      // non-PV tracks stored with the event, input for a future V0 reconstruction
+      registry.add("extraTracks/nExtraTracks", "Number of non-PV tracks per event", {HistType::kTH1F, {{51, -0.5, 50.5}}});
+      registry.add("extraTracks/nGoodExtraTracks", "Number of good-quality non-PV tracks per event", {HistType::kTH1F, {{51, -0.5, 50.5}}});
+      registry.add("extraTracks/ptDcaXY", "DCA_{xy} versus #it{p_{T}} of good-quality non-PV tracks", {HistType::kTH2F, {axispt, axisDcaXY}});
+      registry.add("extraTracks/ptDcaZ", "DCA_{z} versus #it{p_{T}} of good-quality non-PV tracks", {HistType::kTH2F, {axispt, axisDcaZ}});
 
       // candidate steps for the background chain: like-sign candidates
       const std::vector<std::string> likeSignCuts = {"HasCandidate", "CandidateCuts", "Exclusive"};
@@ -247,6 +354,14 @@ struct DGCandCEPAnalyzer {
         registry.add((sys + "IVMptTrkDG").c_str(), "Invariant mass versus track #it{p_{T}} in DG candidates", {HistType::kTH2F, {axisIVM, axispt}});
         registry.add((sys + "rapSysDG").c_str(), "System rapidity in DG candidates", {HistType::kTH1F, {axisRap}});
         registry.add((sys + "IVMrapSysDG").c_str(), "Invariant mass versus system rapidity in DG candidates", {HistType::kTH2F, {axisIVM, axisRap}});
+
+        // diagnostics of non-exclusive and secondary contributions (e.g. K0s)
+        registry.add((sys + "IVMmaxDcaXY").c_str(), "Invariant mass versus max |DCA_{xy}| of the daughters", {HistType::kTH2F, {axisIVM, axisMaxDca}});
+        registry.add((sys + "IVMoccupancy").c_str(), "Invariant mass versus track occupancy", {HistType::kTH2F, {axisIVM, axisOccupancy}});
+        registry.add((sys + "IVMnoCollInRof").c_str(), "Invariant mass versus kNoCollInRofStandard", {HistType::kTH2F, {axisIVM, {2, -0.5, 1.5}}});
+        if (anaPars.nCombine() == 2) {
+          registry.add((sys + "IVMdcaXYProduct").c_str(), "Invariant mass versus DCA_{xy,1} #times DCA_{xy,2}", {HistType::kTH2F, {axisIVM, axisDcaProd}});
+        }
 
         // track QA of all candidate daughters
         registry.add((trk + "nSigmaTPCPEl").c_str(), "n#sigma tpc for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
@@ -382,34 +497,129 @@ struct DGCandCEPAnalyzer {
     Candidate cand;
     cand.trkinds = ivm.trkinds();
     auto pids = anaPars.PIDs();
+    cand.dcaXYProduct = 1.;
     for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
       auto track = tracks.begin() + cand.trkinds[i];
       LorentzVector daughter(track.px(), track.py(), track.pz(), particleMass(pdg, pids[i]));
       cand.daughters.push_back(daughter);
       cand.p4 += daughter;
+      cand.maxDCAxy = std::max(cand.maxDCAxy, std::abs(track.dcaXY()));
+      cand.dcaXYProduct *= track.dcaXY();
+    }
+    if (cand.trkinds.size() != 2) {
+      cand.dcaXYProduct = 0.;
     }
     return cand;
   }
 
-  bool passesCandidateCuts(Candidate const& cand)
+  // first candidate cut which is failed by a candidate
+  int candidateRejection(Candidate const& cand)
   {
     // cut on pt-system
     if (cand.p4.Pt() < anaPars.minptsys() || cand.p4.Pt() > anaPars.maxptsys()) {
-      return false;
+      return kCandPtSys;
     }
     // applicable to 2-track candidates - cut on angle between two tracks
     if (cand.daughters.size() == 2) {
       auto angle = ROOT::Math::VectorUtil::Angle(cand.daughters[0], cand.daughters[1]);
       LOGF(debug, "angle %f (%f / %f)", angle, anaPars.minAlpha(), anaPars.maxAlpha());
       if (angle < anaPars.minAlpha() || angle > anaPars.maxAlpha()) {
-        return false;
+        return kCandAngle;
       }
     }
-    return true;
+    // topological cuts against daughters of secondary decays
+    if (maxDaughterDCAxy >= 0. && cand.maxDCAxy > maxDaughterDCAxy) {
+      return kCandMaxDCAxy;
+    }
+    if (cand.daughters.size() == 2 && minDCAxyProduct < 0. && cand.dcaXYProduct < minDCAxyProduct) {
+      return kCandDCAxyProduct;
+    }
+    return kCandAccepted;
+  }
+
+  // build the candidates of one charge class (S = kUnlike or kLike) and apply the candidate cuts
+  template <int S, typename TTracks>
+  std::vector<Candidate> selectCandidates(std::vector<DGParticle> ivms, TTracks const& tracks)
+  {
+    std::vector<Candidate> cands;
+    for (auto& ivm : ivms) {
+      auto cand = makeCandidate(ivm, tracks);
+      auto result = candidateRejection(cand);
+      registry.fill(HIST("stat/") + HIST(kSign[S]) + HIST("hCandidateCuts"), kCandAll);
+      registry.fill(HIST("stat/") + HIST(kSign[S]) + HIST("hCandidateCuts"), result);
+      if (result == kCandAccepted) {
+        cands.push_back(cand);
+      }
+    }
+    return cands;
+  }
+
+  // event quality and pile-up selection, the counter is filled for each requirement independently
+  bool passesEventQuality(UDCollisionFull const& dgcand)
+  {
+    const std::array<bool, kNEventQuality> failed = {
+      false,
+      !dgcand.trofs(),
+      !dgcand.trs(),
+      !dgcand.hmpr(),
+      !dgcand.sbp(),
+      !dgcand.tfb(),
+      !dgcand.itsROFb(),
+      !dgcand.vtxITSTPC(),
+      maxOccupancyInTime >= 0 && dgcand.occupancyInTime() > maxOccupancyInTime,
+      false};
+    const std::array<bool, kNEventQuality> required = {
+      false,
+      requireNoCollInRofStandard,
+      requireNoCollInTimeRangeStandard,
+      requireNoHighMultCollInPrevRof,
+      requireNoSameBunchPileup,
+      requireNoTFBorder,
+      requireNoITSROFBorder,
+      requireVertexITSTPC,
+      maxOccupancyInTime >= 0,
+      false};
+
+    registry.fill(HIST("stat/hEventQuality"), kEqAll);
+    bool accepted = true;
+    for (int i = kEqAll + 1; i < kEqAccepted; i++) {
+      if (failed[i]) {
+        registry.fill(HIST("stat/hEventQuality"), i);
+        accepted = accepted && !required[i];
+      }
+    }
+    if (accepted) {
+      registry.fill(HIST("stat/hEventQuality"), kEqAccepted);
+    }
+    return accepted;
+  }
+
+  // non-PV tracks of good quality (ITS and TPC); these are the input for a future V0 reconstruction
+  template <typename TTracks>
+  int countGoodExtraTracks(TTracks const& tracks)
+  {
+    int nExtra = 0;
+    int nGoodExtra = 0;
+    for (const auto& track : tracks) {
+      if (track.isPVContributor()) {
+        continue;
+      }
+      nExtra++;
+      auto nTPCCL = track.tpcNClsFindable() - track.tpcNClsFindableMinusFound();
+      if (!track.hasITS() || !track.hasTPC() || nTPCCL < extraTrackMinTPCNCl) {
+        continue;
+      }
+      nGoodExtra++;
+      registry.fill(HIST("extraTracks/ptDcaXY"), track.pt(), track.dcaXY());
+      registry.fill(HIST("extraTracks/ptDcaZ"), track.pt(), track.dcaZ());
+    }
+    registry.fill(HIST("extraTracks/nExtraTracks"), nExtra);
+    registry.fill(HIST("extraTracks/nGoodExtraTracks"), nGoodExtra);
+    return nGoodExtra;
   }
 
   // exclusivity decision for nCands candidates which passed the candidate cuts
-  bool isExclusive(int nCands, int nPVTracks, int nTracks)
+  bool isExclusive(int nCands, int nPVTracks, int nGoodExtraTracks)
   {
     if (nCands == 0) {
       return false;
@@ -422,7 +632,7 @@ struct DGCandCEPAnalyzer {
       case kAllPVTracks:
         return nPVTracks == static_cast<int>(anaPars.nCombine());
       case kNoExtraTracks:
-        return nPVTracks == static_cast<int>(anaPars.nCombine()) && nTracks == nPVTracks;
+        return nPVTracks == static_cast<int>(anaPars.nCombine()) && nGoodExtraTracks <= maxExtraTracks;
       default:
         LOGF(fatal, "Unknown exclusivityMode %d", static_cast<int>(exclusivityMode));
     }
@@ -431,12 +641,18 @@ struct DGCandCEPAnalyzer {
 
   // fill the histograms of the accepted candidates of one charge class (S = kUnlike or kLike)
   template <int S, typename TTracks>
-  void fillCandidates(std::vector<Candidate> const& cands, TTracks const& tracks)
+  void fillCandidates(std::vector<Candidate> const& cands, TTracks const& tracks, EventInfo const& info)
   {
     for (const auto& cand : cands) {
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMptSysDG"), cand.p4.M(), cand.p4.Pt());
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("rapSysDG"), cand.p4.Rapidity());
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMrapSysDG"), cand.p4.M(), cand.p4.Rapidity());
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMmaxDcaXY"), cand.p4.M(), cand.maxDCAxy);
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMoccupancy"), cand.p4.M(), info.occupancy);
+      registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMnoCollInRof"), cand.p4.M(), info.noCollInRof);
+      if (cand.daughters.size() == 2) {
+        registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMdcaXYProduct"), cand.p4.M(), cand.dcaXYProduct);
+      }
 
       // loop over daughters and fill related histograms
       for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
@@ -574,12 +790,12 @@ struct DGCandCEPAnalyzer {
     }
   }
 
-  void processReco(UDCollisionFull const& dgcand, UDTracksFull const& dgtracks, PVTracks const& PVContributors)
+  void processReco(UDCollisionFull const& dgcand, UDTracksFull const& dgtracks, PVTracks const& PVContributors, aod::UDFwdTracks const& fwdtracks)
   {
     // count collisions
     registry.fill(HIST("stat/candCaseAll"), 0., 1.);
     registry.fill(HIST("stat/nPVtracks"), dgcand.numContrib(), 1.);
-    registry.fill(HIST("stat/hSelectionCounter"), 0);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvAll);
 
     // accept only selected run numbers
     int run = dgcand.runNumber();
@@ -608,7 +824,7 @@ struct DGCandCEPAnalyzer {
       return;
     }
     registry.fill(HIST("stat/candCaseAll"), 1, 1.);
-    registry.fill(HIST("stat/hSelectionCounter"), 1);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvBBCollision);
 
     // skip unwanted cases
     // 0. all candidates
@@ -627,21 +843,21 @@ struct DGCandCEPAnalyzer {
       return;
     }
     registry.fill(HIST("stat/candCaseAll"), 2, 1.);
-    registry.fill(HIST("stat/hSelectionCounter"), 2);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvDGClass);
 
     // skip events where the number of PV contributors does not match the stored tracks
     if (dgcand.numContrib() != PVContributors.size()) {
       LOGF(info, "Missmatch of PVContributors %d != %d", dgcand.numContrib(), PVContributors.size());
       return;
     }
-    registry.fill(HIST("stat/hSelectionCounter"), 3);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvPVTracksMatch);
 
     // check if number of track in event within range
     if (dgcand.numContrib() < anaPars.minNTracks() || dgcand.numContrib() > anaPars.maxNTracks()) {
       LOGF(debug, "Rejected 1: %d not in range [%d, %d].", dgcand.numContrib(), anaPars.minNTracks(), anaPars.maxNTracks());
       return;
     }
-    registry.fill(HIST("stat/hSelectionCounter"), 4);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvNTracks);
 
     // skip events with out-of-range net charge
     auto netChargeValues = anaPars.netCharges();
@@ -649,7 +865,7 @@ struct DGCandCEPAnalyzer {
       LOGF(debug, "Rejected 2: %d not in set.", dgcand.netCharge());
       return;
     }
-    registry.fill(HIST("stat/hSelectionCounter"), 5);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvNetCharge);
 
     // skip events with out-of-range rgtrwTOF
     auto rtrwTOF = udhelpers::rPVtrwTOF<false>(dgtracks, PVContributors.size());
@@ -658,7 +874,7 @@ struct DGCandCEPAnalyzer {
       LOGF(debug, "Rejected 3: %f below threshold of %f.", rtrwTOF, minRgtrwTOF);
       return;
     }
-    registry.fill(HIST("stat/hSelectionCounter"), 6);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvPrimTrackWithTOF);
 
     // check FIT information
     auto bitMin = anaPars.dBCMin() + 16;
@@ -675,7 +891,22 @@ struct DGCandCEPAnalyzer {
       if (anaPars.FITvetoes()[4] && TESTBIT(dgcand.bbFDDCpf(), bit))
         return;
     }
-    registry.fill(HIST("stat/hSelectionCounter"), 7);
+    registry.fill(HIST("stat/hSelectionCounter"), kEvFITVeto);
+    registry.fill(HIST("stat/occupancy"), dgcand.occupancyInTime());
+    registry.fill(HIST("stat/nFwdTracks"), fwdtracks.size());
+
+    // veto on forward (muon arm) tracks
+    if (maxFwdTracks >= 0 && fwdtracks.size() > maxFwdTracks) {
+      LOGF(debug, "Rejected: %d forward tracks.", fwdtracks.size());
+      return;
+    }
+    registry.fill(HIST("stat/hSelectionCounter"), kEvFwdTrackVeto);
+
+    // event quality and pile-up
+    if (!passesEventQuality(dgcand)) {
+      return;
+    }
+    registry.fill(HIST("stat/hSelectionCounter"), kEvQuality);
 
     // track rejection counter for all PV tracks and PID hypotheses
     const int nHypos = static_cast<int>(anaPars.nCombine());
@@ -695,40 +926,28 @@ struct DGCandCEPAnalyzer {
     }
 
     // apply the candidate cuts
-    std::array<std::vector<Candidate>, 2> cands;
-    auto unlikeIVMs = pidsel.unlikeIVMs();
-    auto likeIVMs = pidsel.likeIVMs();
-    for (auto& ivm : unlikeIVMs) {
-      auto cand = makeCandidate(ivm, PVContributors);
-      if (passesCandidateCuts(cand)) {
-        cands[kUnlike].push_back(cand);
-      }
-    }
-    for (auto& ivm : likeIVMs) {
-      auto cand = makeCandidate(ivm, PVContributors);
-      if (passesCandidateCuts(cand)) {
-        cands[kLike].push_back(cand);
-      }
-    }
+    std::array<std::vector<Candidate>, 2> cands = {
+      selectCandidates<kUnlike>(pidsel.unlikeIVMs(), PVContributors),
+      selectCandidates<kLike>(pidsel.likeIVMs(), PVContributors)};
     LOGF(debug, "good candidates; Unlike %d / Like %d", cands[kUnlike].size(), cands[kLike].size());
     registry.fill(HIST("system/unlike/nIVMs"), cands[kUnlike].size(), 1.);
     registry.fill(HIST("system/like/nIVMs"), cands[kLike].size(), 1.);
 
     // exclusivity
     const int nPVTracks = PVContributors.size();
-    const int nTracks = dgtracks.size();
+    const int nGoodExtraTracks = countGoodExtraTracks(dgtracks);
     std::array<bool, 2> exclusive{};
     for (int s = kUnlike; s <= kLike; s++) {
-      exclusive[s] = isExclusive(cands[s].size(), nPVTracks, nTracks);
+      exclusive[s] = isExclusive(cands[s].size(), nPVTracks, nGoodExtraTracks);
     }
 
     // update the candidate steps of the counters
     if (nIVMs[kUnlike] > 0) {
-      registry.fill(HIST("stat/hSelectionCounter"), 8);
+      registry.fill(HIST("stat/hSelectionCounter"), kEvHasCandidate);
       if (!cands[kUnlike].empty()) {
-        registry.fill(HIST("stat/hSelectionCounter"), 9);
+        registry.fill(HIST("stat/hSelectionCounter"), kEvCandidateCuts);
         if (exclusive[kUnlike]) {
-          registry.fill(HIST("stat/hSelectionCounter"), 10);
+          registry.fill(HIST("stat/hSelectionCounter"), kEvExclusive);
         }
       }
     }
@@ -756,11 +975,14 @@ struct DGCandCEPAnalyzer {
     registry.get<TH1>(HIST("stat/nDGperRun"))->Fill(Form("%d", run), 1);
 
     // fill the candidate histograms
+    EventInfo info;
+    info.occupancy = dgcand.occupancyInTime();
+    info.noCollInRof = dgcand.trofs();
     if (exclusive[kUnlike]) {
-      fillCandidates<kUnlike>(cands[kUnlike], PVContributors);
+      fillCandidates<kUnlike>(cands[kUnlike], PVContributors, info);
     }
     if (exclusive[kLike]) {
-      fillCandidates<kLike>(cands[kLike], PVContributors);
+      fillCandidates<kLike>(cands[kLike], PVContributors, info);
     }
   }
 
