@@ -112,8 +112,6 @@ enum CandidateRejection {
   kCandAll = 0,
   kCandPtSys,
   kCandAngle,
-  kCandMaxDCAxy,
-  kCandDCAxyProduct,
   kCandAccepted,
   kNCandRejection
 };
@@ -160,10 +158,6 @@ struct DGCandCEPAnalyzer {
   Configurable<int> maxExtraTracks{"maxExtraTracks", 0, "exclusivityMode 3: maximum number of good-quality non-PV tracks"};
   Configurable<int> extraTrackMinTPCNCl{"extraTrackMinTPCNCl", 50, "Minimum number of found TPC clusters of a good-quality non-PV track (ITS and TPC are required)"};
 
-  // topological candidate cuts
-  Configurable<float> maxDaughterDCAxy{"maxDaughterDCAxy", -1., "Maximum |DCAxy| of all candidate daughters (cm), < 0: no cut"};
-  Configurable<float> minDCAxyProduct{"minDCAxyProduct", -1., "2-prong candidates: minimum DCAxy1 * DCAxy2 (cm^2), >= 0: no cut"};
-
   // ccdb
   Service<o2::ccdb::BasicCCDBManager> ccdb;
 
@@ -186,7 +180,6 @@ struct DGCandCEPAnalyzer {
   ConfigurableAxis rapAxis{"rapAxis", {100, -1.0, 1.0}, "System rapidity"};
   ConfigurableAxis angleAxis{"angleAxis", {160, 0.0, 3.2}, "Opening angle of 2-prong candidates"};
   ConfigurableAxis maxDcaAxis{"maxDcaAxis", {100, 0.0, 0.1}, "Maximum |DCAxy| of the daughters"};
-  ConfigurableAxis dcaProdAxis{"dcaProdAxis", {200, -0.001, 0.001}, "DCAxy1 * DCAxy2 of 2-prong candidates"};
   ConfigurableAxis occupancyAxis{"occupancyAxis", {105, -50., 1000.}, "Track occupancy in time range, -1: not available"};
   ConfigurableAxis tpcSignalAxis{"tpcSignalAxis", {300, 0., 300.}, "TPC dE/dx"};
   ConfigurableAxis tofSignalAxis{"tofSignalAxis", {700, -2., 5.}, "TOF signal / 1E4"};
@@ -222,8 +215,7 @@ struct DGCandCEPAnalyzer {
     std::vector<int> trkinds;
     std::vector<LorentzVector> daughters;
     LorentzVector p4;
-    float maxDCAxy = 0.;     // maximum |DCAxy| of the daughters
-    float dcaXYProduct = 0.; // DCAxy1 * DCAxy2, 2-prong candidates only
+    float maxDCAxy = 0.; // maximum |DCAxy| of the daughters
   };
 
   // per-event information used when filling the candidate histograms
@@ -264,7 +256,6 @@ struct DGCandCEPAnalyzer {
     const AxisSpec axisP{pAxis, "p_{TPC Inner.} (GeV/c)"};
     const AxisSpec axisAngle{angleAxis, "(#alpha) (rad)"};
     const AxisSpec axisMaxDca{maxDcaAxis, "max |DCA_{xy}| of daughters (cm)"};
-    const AxisSpec axisDcaProd{dcaProdAxis, "DCA_{xy,1} #times DCA_{xy,2} (cm^{2})"};
     const AxisSpec axisOccupancy{occupancyAxis, "occupancy in time range"};
     const AxisSpec axisPairMass{pairMassAxis, "M_{pair} (GeV/c^{2})"};
     const AxisSpec axisTPCSignal{tpcSignalAxis, "TPC dE/dx"};
@@ -304,7 +295,7 @@ struct DGCandCEPAnalyzer {
       registry.add("stat/nFwdTracks", "Number of forward tracks of events passing the FIT veto", {HistType::kTH1F, {{21, -0.5, 20.5}}});
 
       // candidate rejection counter: first failed candidate cut
-      const std::array<std::string, kNCandRejection> candidateCuts = {"All", "PtSys", "Angle", "MaxDCAxy", "DCAxyProduct", "Accepted"};
+      const std::array<std::string, kNCandRejection> candidateCuts = {"All", "PtSys", "Angle", "Accepted"};
       for (const auto& sign : kSign) {
         auto hCandidateCuts = registry.add<TH1>(("stat/" + std::string(sign) + "hCandidateCuts").c_str(), "Candidate rejections (first failed cut);;NCandidates", HistType::kTH1I, {{kNCandRejection, 0., static_cast<double>(kNCandRejection)}});
         for (int i = 0; i < kNCandRejection; i++) {
@@ -372,9 +363,6 @@ struct DGCandCEPAnalyzer {
         registry.add((sys + "IVMmaxDcaXY").c_str(), "Invariant mass versus max |DCA_{xy}| of the daughters", {HistType::kTH2F, {axisIVM, axisMaxDca}});
         registry.add((sys + "IVMoccupancy").c_str(), "Invariant mass versus track occupancy", {HistType::kTH2F, {axisIVM, axisOccupancy}});
         registry.add((sys + "IVMnoCollInRof").c_str(), "Invariant mass versus kNoCollInRofStandard", {HistType::kTH2F, {axisIVM, {2, -0.5, 1.5}}});
-        if (anaPars.nCombine() == 2) {
-          registry.add((sys + "IVMdcaXYProduct").c_str(), "Invariant mass versus DCA_{xy,1} #times DCA_{xy,2}", {HistType::kTH2F, {axisIVM, axisDcaProd}});
-        }
 
         // track QA of all candidate daughters
         registry.add((trk + "nSigmaTPCPEl").c_str(), "n#sigma tpc for electrons versus #it{p_{t}}", {HistType::kTH2F, {axispt, axisnsTPC}});
@@ -510,17 +498,12 @@ struct DGCandCEPAnalyzer {
     Candidate cand;
     cand.trkinds = ivm.trkinds();
     auto pids = anaPars.PIDs();
-    cand.dcaXYProduct = 1.;
     for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
       auto track = tracks.begin() + cand.trkinds[i];
       LorentzVector daughter(track.px(), track.py(), track.pz(), particleMass(pdg, pids[i]));
       cand.daughters.push_back(daughter);
       cand.p4 += daughter;
       cand.maxDCAxy = std::max(cand.maxDCAxy, std::abs(track.dcaXY()));
-      cand.dcaXYProduct *= track.dcaXY();
-    }
-    if (cand.trkinds.size() != 2) {
-      cand.dcaXYProduct = 0.;
     }
     return cand;
   }
@@ -539,13 +522,6 @@ struct DGCandCEPAnalyzer {
       if (angle < anaPars.minAlpha() || angle > anaPars.maxAlpha()) {
         return kCandAngle;
       }
-    }
-    // topological cuts against daughters of secondary decays
-    if (maxDaughterDCAxy >= 0. && cand.maxDCAxy > maxDaughterDCAxy) {
-      return kCandMaxDCAxy;
-    }
-    if (cand.daughters.size() == 2 && minDCAxyProduct < 0. && cand.dcaXYProduct < minDCAxyProduct) {
-      return kCandDCAxyProduct;
     }
     return kCandAccepted;
   }
@@ -663,9 +639,6 @@ struct DGCandCEPAnalyzer {
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMmaxDcaXY"), cand.p4.M(), cand.maxDCAxy);
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMoccupancy"), cand.p4.M(), info.occupancy);
       registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMnoCollInRof"), cand.p4.M(), info.noCollInRof);
-      if (cand.daughters.size() == 2) {
-        registry.fill(HIST("system/") + HIST(kSign[S]) + HIST("IVMdcaXYProduct"), cand.p4.M(), cand.dcaXYProduct);
-      }
 
       // loop over daughters and fill related histograms
       for (std::size_t i = 0; i < cand.trkinds.size(); i++) {
